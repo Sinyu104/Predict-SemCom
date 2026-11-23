@@ -170,6 +170,11 @@ def parse_args():
                    help="Fix the random seed. Seeds the cube placement (re-seeded at the start "
                         "of every task) and the interference injector, so runs with the same "
                         "seed see the same sequence of cube layouts. Default: random.")
+    p.add_argument("--between_all_chunks", action="store_true", default=False,
+                   help="Send the 'between' frames (steps 5,10,15,20,25 counted from the start "
+                        "of the chunk) for EVERY chunk, not only the first chunk of each "
+                        "episode. The 'step' field stays the absolute step in the episode. "
+                        "The server must accept between messages after chunk 0.")
     p.add_argument("--camera", nargs="+", type=int, default=[1],
                    help="Camera IDs to activate and save (1=fixed, 2=second fixed, "
                         "3=wrist). E.g. --camera 1 2. All active cameras are sent in the "
@@ -198,7 +203,8 @@ GRIPPER_HOLD_RADIUS = 0.08   # m — cube centre this close to the end effector 
 # During chunk 0 ONLY (the first chunk of each episode), the observation after each of these many
 # actions (counted from the chunk's start) is sent to the server as its own small "between"
 # message (client.send_between), tagged with the absolute step in the episode, so a stateful
-# server can warm start. The server ignores them after chunk 0, so later chunks send none.
+# server can warm start. By default later chunks send none (the server ignores them);
+# --between_all_chunks sends them for every chunk.
 # Requests themselves stay one-observation-sized.
 BETWEEN_STEPS = (5, 10, 15, 20, 25)
 
@@ -449,7 +455,8 @@ def evaluate_task(task_name: str, args) -> dict:
                 if not args.scripted:
                     row = _pose_row(scene)   # read at the same instant as obs_t
                     pose_rows.append(row)
-                    if chunk_idx == 1 and (step - chunk_start) in BETWEEN_STEPS:
+                    if ((chunk_idx == 1 or args.between_all_chunks)
+                            and (step - chunk_start) in BETWEEN_STEPS):
                         client.send_between(obs_t, step, pose=[row])
                 if scene.is_success():
                     success = True
