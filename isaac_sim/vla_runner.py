@@ -82,14 +82,18 @@ import numpy as np
 # ── SimulationApp must be created before any Isaac Sim imports ───────────── #
 _pre = argparse.ArgumentParser(add_help=False)
 _pre.add_argument("--headless", action="store_true", default=False)
+_pre.add_argument("--active_gpu", type=int, default=None)
 _pre_args, _ = _pre.parse_known_args()
 
 from isaacsim import SimulationApp
-simulation_app = SimulationApp({
+_app_cfg = {
     "headless":      _pre_args.headless,
     "renderer":      "RayTracedLighting",
     "anti_aliasing": 0,
-})
+}
+if _pre_args.active_gpu is not None:      # multi-GPU server: render + simulate on this GPU only
+    _app_cfg.update(active_gpu=_pre_args.active_gpu, physics_gpu=_pre_args.active_gpu, multi_gpu=False)
+simulation_app = SimulationApp(_app_cfg)
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -124,7 +128,9 @@ def parse_args():
     p.add_argument("--data_dir",          type=str,   default="data",
                    help="Root data directory containing task.json files")
     p.add_argument("--headless",          action="store_true", default=False)
-    p.add_argument("--verbose",           action="store_true", default=False,
+    p.add_argument("--active_gpu",        type=int,   default=None,
+                   help="Render and simulate on this GPU only (multi-GPU off); default: Isaac Sim's choice")
+    p.add_argument("--verbose",          action="store_true", default=False,
                    help="Show everything Kit prints. By default only the episode results, "
                         "summary and errors are shown (the full log is still written to "
                         "Kit's log file).")
@@ -300,6 +306,10 @@ def evaluate_task(task_name: str, args) -> dict:
         else:
             print("[VLARunner] WARNING: --start_episode without --seed only changes the "
                   "numbering; cube layouts are random anyway.")
+        if client is not None:
+            # the 'episode' field the server sees must be the real episode number (the semcom server seeds its
+            # channel/predictor RNG with seed + episode), so the first new_episode() call reports first_ep + 1
+            client._episode = first_ep
 
     n_success      = 0
     total_latency  = 0.0
