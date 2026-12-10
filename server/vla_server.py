@@ -359,6 +359,7 @@ class Pi0FastServer:
         instruction:   str,
         obs_rgb_wrist: np.ndarray | None = None,
         state:         list | None = None,
+        temperature:   float | None = None,
     ) -> list:
         """
         Run PI0Fast inference and return a full action chunk.
@@ -424,7 +425,11 @@ class Pi0FastServer:
 
         # Autoregressive generation with KV cache (O(N) instead of O(N²)).
         max_steps   = self.policy.config.max_decoding_steps
-        temperature = self.policy.config.temperature
+        # Per-request override (client "temperature" field) > --temperature > config (0.0).
+        # 0 = greedy: identical observation -> identical chunk, which lets the robot fall
+        # into an exact repeating loop.  > 0 samples the FAST tokens instead.
+        if temperature is None:
+            temperature = self.policy.config.temperature
         lm_head     = model.paligemma_with_expert.paligemma.lm_head
 
         # FAST token range for forced sampling after the text prefix is generated.
@@ -630,6 +635,10 @@ def run_server(args):
         action_dim = args.action_dim,
         device     = args.device,
     )
+    if args.temperature is not None:
+        server.policy.config.temperature = args.temperature
+    print(f"[Pi0FastServer] default decoding temperature = {server.policy.config.temperature} "
+          f"(a request's 'temperature' field overrides it)", flush=True)
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -716,8 +725,11 @@ def run_server(args):
                 except Exception as _e:
                     print(f"[DIAG-req] seq={seq} diag-failed: {_e}", flush=True)
 
+                temp = data.get("temperature")
+                temp = float(temp) if temp is not None else None
                 t0           = time.perf_counter()
-                action_chunk = server.predict(obs_rgb, instruction, obs_rgb_wrist, state)
+                action_chunk = server.predict(obs_rgb, instruction, obs_rgb_wrist, state,
+                                              temperature=temp)
                 ms           = (time.perf_counter() - t0) * 1000
 
                 n_requests += 1
@@ -800,6 +812,9 @@ def parse_args():
                    help="TCP host to listen on (ros2_bridge.py must use the same)")
     p.add_argument("--port",        type=int,   default=5555,
                    help="TCP port to listen on")
+    p.add_argument("--temperature", type=float, default=None,
+                   help="Default FAST decoding temperature (config default 0.0 = greedy). "
+                        "A request's 'temperature' field overrides it.")
     p.add_argument("--instruction", type=str,
                    default="pick up the red cube and place it on the tray",
                    help="Fallback instruction if not provided in the request")

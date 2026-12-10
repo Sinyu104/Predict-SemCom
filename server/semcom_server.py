@@ -888,7 +888,7 @@ class PolicyClient:
         print("[SemCom] Policy server connected.")
 
     def predict(self, img_rgb: np.ndarray, instruction: str,
-                passthrough_b64: str | None = None) -> list:
+                passthrough_b64: str | None = None, extra: dict | None = None) -> list:
         """
         passthrough_b64 : the client's original JPEG, forwarded byte-for-byte.
 
@@ -905,12 +905,14 @@ class PolicyClient:
             Image.fromarray(img_rgb).save(buf, format="JPEG", quality=self.jpeg_quality)
             jpeg_b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
         self._seq += 1
-        payload = json.dumps({
+        req = {
             "seq":         self._seq,
             "jpeg_b64":    jpeg_b64,
             "instruction": instruction,
             "unnorm_key":  "franka_isaac",
-        }).encode()
+        }
+        req.update(extra or {})          # client's state / unnorm_key (SO-101) override the Franka default
+        payload = json.dumps(req).encode()
         self.sock.sendall(len(payload).to_bytes(4, "big") + payload)
         n = int.from_bytes(_recv_all(self.sock, 4), "big")
         reply = json.loads(_recv_all(self.sock, n))
@@ -919,7 +921,8 @@ class PolicyClient:
             return [0.0] * 7
         return reply["action"]
 
-    def predict_multi(self, imgs: dict, instruction: str, passthrough: dict | None = None):
+    def predict_multi(self, imgs: dict, instruction: str, passthrough: dict | None = None,
+                      extra: dict | None = None):
         """Multi-camera request ({camera id: image}) for a policy such as PI0Fast.  The policy server reads
         `images_b64` (cam1 = lowest id).  passthrough = the client's original per-camera JPEGs, forwarded
         byte-for-byte (bypass mode)."""
@@ -932,8 +935,10 @@ class PolicyClient:
                 Image.fromarray(img).save(buf, format="JPEG", quality=self.jpeg_quality)
                 images_b64[str(cam)] = base64.b64encode(buf.getvalue()).decode("utf-8")
         self._seq += 1
-        payload = json.dumps({"seq": self._seq, "images_b64": images_b64,
-                              "instruction": instruction, "unnorm_key": "franka_isaac"}).encode()
+        req = {"seq": self._seq, "images_b64": images_b64,
+               "instruction": instruction, "unnorm_key": "franka_isaac"}
+        req.update(extra or {})          # client's state / unnorm_key (SO-101) override the Franka default
+        payload = json.dumps(req).encode()
         self.sock.sendall(len(payload).to_bytes(4, "big") + payload)
         n = int.from_bytes(_recv_all(self.sock, 4), "big")
         reply = json.loads(_recv_all(self.sock, n))
@@ -1085,6 +1090,10 @@ def run_server(args):
                     def _dec(b64):
                         return np.array(Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB"), dtype=np.uint8)
                     imgs_b64 = data.get("images_b64") or {}
+                    if not imgs_b64 and "jpeg_b64_wrist" in data and "jpeg_b64" in data:
+                        # so101_runner sends jpeg_b64 (-> cam1) + jpeg_b64_wrist (-> cam2), the same
+                        # mapping vla_server applies; keep both views instead of dropping the second.
+                        imgs_b64 = {"1": data["jpeg_b64"], "2": data["jpeg_b64_wrist"]}
                     # optional (wz2cam): the 5 in-between frames (steps 5,10,..,25 of the chunk just executed), oldest first,
                     # {"1": [b64 x5], "2": [b64 x5]}.  Sent with request 1 so the predictor starts from a REAL strided history.
                     between_b64 = data.get("between_b64") or {}
@@ -1120,6 +1129,7 @@ def run_server(args):
                     continue
 
                 instr = data.get("instruction", args.instruction)
+                fwd = {k: data[k] for k in ("state", "unnorm_key") if k in data}   # SO-101: joint state + its unnorm key
 
                 t0 = time.perf_counter()
                 try:
@@ -1144,13 +1154,14 @@ def run_server(args):
                 if obs_multi:
                     action = policy.predict_multi(
                         obs_multi if args.shadow_bypass else x_tilde, instr,
-                        passthrough=imgs_b64 if args.mode == "bypass" else None)
+                        passthrough=imgs_b64 if args.mode == "bypass" else None, extra=fwd)
                     x_multi = x_tilde
                     x_tilde = x_tilde[next(iter(x_tilde))]   # first camera, for the dump / debug lines below
                 else:
                     action = policy.predict(
                         x_tilde, instr,
                         passthrough_b64=data["jpeg_b64"] if args.mode == "bypass" else None,
+                        extra=fwd,
                     )
                 prev_act = action
                 ms = (time.perf_counter() - t0) * 1000

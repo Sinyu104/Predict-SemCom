@@ -53,10 +53,13 @@ Usage
 
 import argparse
 import base64
+import csv
 import io
 import json
+import logging
 import os
 import socket
+import sys
 import threading
 import time
 
@@ -106,10 +109,18 @@ class PolicyTCPClient:
     """
 
     def __init__(self, host: str, port: int, jpeg_quality: int = 85,
-                 timeout_s: float = 30.0):
+                 timeout_s: float = 30.0, temperature: float | None = None):
         self.jpeg_quality = jpeg_quality
+        self.temperature = temperature
         self._seq = 0
         self.episode = 0
+        # Uplink accounting for the last request (bits).  jpeg = raw JPEG bytes of the
+        # camera images (the source-coded observation); msg = the whole framed TCP message
+        # (base64 + JSON + state + 4-byte header).  server_tx_bits = what the server reports
+        # actually went over its simulated channel (semcom_server), None when not reported.
+        self.last_jpeg_bits = 0
+        self.last_msg_bits = 0
+        self.last_server_tx_bits = None
         print(f"[SO101Runner] Connecting to policy server at {host}:{port} ...")
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.settimeout(timeout_s)
@@ -132,6 +143,7 @@ class PolicyTCPClient:
     def _encode(self, rgb: np.ndarray) -> str:
         buf = io.BytesIO()
         Image.fromarray(rgb).save(buf, format="JPEG", quality=self.jpeg_quality)
+        self.last_jpeg_bits += 8 * buf.tell()
         return base64.b64encode(buf.getvalue()).decode("utf-8")
 
     # -- public ----------------------------------------------------------- #
@@ -156,6 +168,7 @@ class PolicyTCPClient:
         `exec_horizon` is None when the server did not specify one.
         """
         self._seq += 1
+        self.last_jpeg_bits = 0          # _encode() adds each camera's JPEG size
         req = {
             "seq": self._seq,
             "episode": self.episode,
@@ -165,10 +178,13 @@ class PolicyTCPClient:
         }
         if state is not None:
             req["state"] = [float(v) for v in state]
+        if self.temperature is not None:
+            req["temperature"] = self.temperature
         if cam_aux_rgb is not None:
             req["jpeg_b64_wrist"] = self._encode(cam_aux_rgb)
 
         payload = json.dumps(req).encode()
+        self.last_msg_bits = 8 * (len(payload) + 4)
         self.sock.sendall(len(payload).to_bytes(4, "big") + payload)
 
         n = int.from_bytes(self._recv_all(4), "big")
@@ -188,6 +204,10 @@ class PolicyTCPClient:
                 f"expected action dim {ACTION_DIM}, got shape {actions.shape} "
                 f"-- server may still be configured for the 7-DoF Franka policy"
             )
+
+        # semcom_server may report the channel bits it actually sent for this request
+        tx = reply.get("tx_bits")
+        self.last_server_tx_bits = int(tx) if tx is not None else None
 
         horizon = reply.get("exec_horizon")
         return actions, (int(horizon) if horizon is not None else None), "ok"
@@ -221,6 +241,36 @@ def build_robot(args) -> SO101Follower:
         max_relative_target=args.max_relative_target,
     )
     return SO101Follower(cfg)
+
+
+def parse_p_gains(specs: list[str]) -> dict[str, int]:
+    gains = {}
+    for spec in specs:
+        name, _, val = spec.partition("=")
+        if name not in MOTOR_ORDER or not val.isdigit():
+            raise SystemExit(f"--p_gain expects <motor>=<int> with motor in {MOTOR_ORDER}, got {spec!r}")
+        gains[name] = int(val)
+    return gains
+
+
+def apply_p_gains(robot: SO101Follower, specs: list[str]) -> None:
+    """
+    Per-joint P_Coefficient overrides, e.g. ["shoulder_lift=32"].
+
+    lerobot's configure() (run inside connect()) sets every motor to P=16.  At that gain
+    shoulder_lift cannot lift the outstretched arm: commanded 16.5, it stalled at 24.4 and
+    never descended onto the cube (joint_track_test.py: -8 deg target -> +5.3 deg error at
+    P=16, +2.1 at P=32).  Written right after connect, with torque briefly off as the
+    servo requires; the gain then persists across the torque toggles between episodes.
+    """
+    gains = parse_p_gains(specs)
+    if not gains:
+        return
+    with robot.bus.torque_disabled(list(gains)):      # only the joints being changed go limp, for milliseconds
+        for name, val in gains.items():
+            robot.bus.write("P_Coefficient", name, val)
+    got = {n: robot.bus.read("P_Coefficient", n, normalize=False) for n in gains}
+    print(f"[SO101Runner] P_Coefficient overrides: {got} (others stay at lerobot's default)")
 
 
 def to_action_dict(vec: np.ndarray) -> dict[str, float]:
@@ -271,6 +321,223 @@ class FinishKey:
             self._thread.join(timeout=1.0)
 
 
+class _Tee:
+    """Write to the console AND the run's console.log (prompts and warnings included)."""
+
+    def __init__(self, stream, fh):
+        self.stream, self.fh = stream, fh
+
+    def write(self, data):
+        self.stream.write(data)
+        try:
+            self.fh.write(data)
+            self.fh.flush()
+        except ValueError:          # log file already closed at interpreter exit
+            pass
+        return len(data)
+
+    def flush(self):
+        self.stream.flush()
+
+    def isatty(self):
+        return self.stream.isatty()
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
+class RunLog:
+    """
+    Everything one runner invocation produced, in  <log_dir>/<date>_<time>_p<port>/ :
+
+        args.json       the exact command-line settings (gains, blend, chunking, server, ...)
+        console.log     everything printed, including lerobot clamp warnings and prompts
+        requests.jsonl  one line per server request: episode, step, time, latency, state,
+                        the full returned chunk, how many steps were executed, the blended
+                        commands actually sent, and the uplink bits
+        episodes.csv    one row per episode: steps, requests, Hz, latency, bits, success,
+                        and the video file when --record is on
+    """
+
+    def __init__(self, log_dir: str | None, args):
+        self.enabled = bool(log_dir)
+        self.dir = None
+        self._req = self._ep = self._ep_writer = None
+        if not self.enabled:
+            return
+        self.dir = os.path.join(log_dir, f"{time.strftime('%Y%m%d_%H%M%S')}_p{args.server_port}")
+        os.makedirs(self.dir, exist_ok=True)
+        with open(os.path.join(self.dir, "args.json"), "w") as f:
+            json.dump(vars(args) | {"argv": sys.argv}, f, indent=2)
+        self._console = open(os.path.join(self.dir, "console.log"), "a", encoding="utf-8")
+        orig_out, orig_err = sys.stdout, sys.stderr
+        sys.stdout = _Tee(orig_out, self._console)
+        sys.stderr = _Tee(orig_err, self._console)
+        # Handlers created before the swap still point at the old streams.  The root handler
+        # (lerobot's clamp warnings propagate to it) holds the raw sys.__stderr__, which is
+        # not the same object as sys.stderr when colorama has wrapped it.
+        old = (orig_out, orig_err, sys.__stdout__, sys.__stderr__)
+        for h in logging.getLogger().handlers:
+            if isinstance(h, logging.StreamHandler) and any(h.stream is o for o in old):
+                h.setStream(sys.stderr)
+        self._req = open(os.path.join(self.dir, "requests.jsonl"), "a", encoding="utf-8")
+        print(f"[SO101Runner] Logging this run to {self.dir}")
+
+    def request(self, rec: dict) -> None:
+        if self._req:
+            self._req.write(json.dumps(rec) + "\n")
+            self._req.flush()
+
+    def episode(self, rec: dict) -> None:
+        if not self.enabled:
+            return
+        path = os.path.join(self.dir, "episodes.csv")
+        new = not os.path.exists(path)
+        with open(path, "a", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(rec))
+            if new:
+                w.writeheader()
+            w.writerow(rec)
+
+    def close(self) -> None:
+        if self._req:
+            self._req.close()
+            self._req = None
+
+
+class Preview:
+    """
+    Live window of what the policy sees (--show): WRIST | TOP side by side, with
+    episode / step / latency / bits overlaid.  Uses the runner's own frames, because
+    the runner holds both cameras and a second program cannot open them.
+
+    Refreshed on every request (the frames actually sent) and on every executed
+    step (a fresh async camera read), so the arm can be watched moving.  The window
+    freezes during the ~1.8 s server wait and at ENTER prompts.
+
+    --record DIR writes exactly what the window shows (overlay included) to one MP4
+    per episode, works with or without --show.  The video is REAL TIME: frames are
+    written on a fixed 30 fps clock and the last image is repeated to fill gaps, so
+    the ~1.8 s server waits appear as pauses, as they did on the arm.
+
+    The RIGHT ARROW also works while the window has focus (the console listener
+    only sees keys when the console is focused).
+    """
+    RIGHT_ARROW = 2555904          # cv2.waitKeyEx code on Windows
+
+    def __init__(self, show: bool, scale: float = 0.6, record_dir: str | None = None,
+                 record_fps: float = 30.0, tag: str = ""):
+        self.show_window = show
+        self.record_dir = record_dir
+        self.enabled = show or bool(record_dir)
+        self.scale = scale
+        self.fps = record_fps
+        self.tag = tag
+        self.name = "SO-101: wrist (jpeg_b64) | top (jpeg_b64_wrist)"
+        self.writer = None
+        self.last_img = None
+        self.t0 = None
+        self.n_written = 0
+        self.path = None
+        if self.enabled:
+            import cv2
+            self.cv2 = cv2
+        if show:
+            self.cv2.namedWindow(self.name, cv2.WINDOW_NORMAL)
+        if record_dir:
+            os.makedirs(record_dir, exist_ok=True)
+
+    # -- recording ------------------------------------------------------------ #
+
+    def start_episode(self, ep_idx: int) -> None:
+        if not self.record_dir:
+            return
+        self.end_episode()
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        tag = f"_{self.tag}" if self.tag else ""
+        self.path = os.path.join(self.record_dir, f"{stamp}{tag}_ep{ep_idx:02d}.mp4")
+        self.writer, self.last_img, self.t0, self.n_written = None, None, None, 0
+
+    def _record(self, img) -> None:
+        if not self.record_dir or self.path is None:
+            return
+        cv2 = self.cv2
+        if self.writer is None:                      # open lazily: frame size known now
+            h, w = img.shape[:2]
+            self.writer = cv2.VideoWriter(self.path, cv2.VideoWriter_fourcc(*"mp4v"),
+                                          self.fps, (w, h))
+            if not self.writer.isOpened():
+                print(f"[SO101Runner] recording disabled: cannot open {self.path}")
+                self.record_dir = None
+                return
+            self.t0 = time.perf_counter()
+        # Fill the time since the previous frame with that frame (real-time playback),
+        # then write the new one.
+        due = int((time.perf_counter() - self.t0) * self.fps)
+        while self.last_img is not None and self.n_written < due:
+            self.writer.write(self.last_img)
+            self.n_written += 1
+        self.writer.write(img)
+        self.n_written += 1
+        self.last_img = img
+
+    def end_episode(self) -> None:
+        if self.writer is not None:
+            if self.last_img is not None:            # cover the time up to the episode end
+                due = int((time.perf_counter() - self.t0) * self.fps)
+                while self.n_written < due:
+                    self.writer.write(self.last_img)
+                    self.n_written += 1
+            self.writer.release()
+            print(f"[SO101Runner] recorded {self.n_written / self.fps:.1f} s -> {self.path}")
+        self.writer, self.last_img = None, None
+
+    # -- display -------------------------------------------------------------- #
+
+    def show(self, wrist, top, text: str, finish=None, sub: str = "") -> None:
+        if not self.enabled:
+            return
+        cv2 = self.cv2
+        try:
+            views = [wrist] + ([top] if top is not None else [])
+            h = min(v.shape[0] for v in views)
+            views = [v if v.shape[0] == h else cv2.resize(v, (int(v.shape[1] * h / v.shape[0]), h))
+                     for v in views]
+            img = cv2.cvtColor(np.concatenate(views, axis=1), cv2.COLOR_RGB2BGR)
+            if self.scale != 1.0:
+                img = cv2.resize(img, None, fx=self.scale, fy=self.scale)
+            cv2.putText(img, text, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4, cv2.LINE_AA)
+            cv2.putText(img, text, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 1, cv2.LINE_AA)
+            if sub:
+                cv2.putText(img, sub, (8, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 4, cv2.LINE_AA)
+                cv2.putText(img, sub, (8, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
+            self._record(img)
+            if self.show_window:
+                cv2.imshow(self.name, img)
+                key = cv2.waitKeyEx(1)
+                if finish is not None and key == self.RIGHT_ARROW:
+                    finish.pressed.set()
+        except Exception as e:                 # a display problem must never stop the arm loop
+            print(f"[SO101Runner] preview/recording disabled: {e}")
+            self.enabled = False
+
+    def show_live(self, robot, args, text: str, finish=None, sub: str = "") -> None:
+        """Fresh frames between requests (during chunk execution)."""
+        if not self.enabled:
+            return
+        try:
+            wrist = robot.cameras["main"].async_read(timeout_ms=50)
+            top = None if args.single_camera else robot.cameras["aux"].async_read(timeout_ms=50)
+        except Exception:
+            return                             # no new frame this tick; skip, never block
+        self.show(wrist, top, text, finish, sub)
+
+    def close(self):
+        self.end_episode()
+        if self.show_window:
+            self.cv2.destroyAllWindows()
+
+
 def hold_current_pose(robot: SO101Follower) -> None:
     """
     Turn torque back on WITHOUT the arm jumping.
@@ -283,6 +550,68 @@ def hold_current_pose(robot: SO101Follower) -> None:
     present = robot.bus.sync_read("Present_Position")
     robot.bus.sync_write("Goal_Position", present)
     robot.bus.enable_torque()
+
+
+def hold_current_pose_or_recover(robot: SO101Follower, p_gains: list[str]) -> None:
+    """
+    hold_current_pose(), but a latched Feetech fault (typically the gripper: "Overload error"
+    after squeezing the cube) no longer kills the run.  The servo refuses Torque_Enable until
+    it is power-cycled, so ask for that, re-write the motor settings, and try again.
+    """
+    while True:
+        try:
+            hold_current_pose(robot)
+            return
+        except RuntimeError as e:
+            print(f"\n[SO101Runner] Could not re-enable torque: {str(e).splitlines()[0][:200]}")
+            print("[SO101Runner] A motor latched a protection fault (an 'Overload error' on id 6 is "
+                  "the gripper, from squeezing the cube).  It refuses torque until power-cycled.")
+            print("[SO101Runner] SUPPORT THE ARM, unplug the arm's power supply for ~5 s, plug it "
+                  "back in, put the arm in the start pose.")
+            input("[SO101Runner] Then press ENTER to retry (Ctrl-C to quit) ...")
+            try:
+                reconfigure_motors(robot, p_gains)
+            except RuntimeError as e2:
+                print(f"[SO101Runner] Reconfigure failed: {str(e2).splitlines()[0][:200]}")
+
+
+def reconfigure_motors(robot: SO101Follower, p_gains: list[str]) -> None:
+    """
+    Re-write what SO101Follower.configure() + --p_gain set, with torque left OFF.
+
+    configure() itself re-enables torque on exit, which would make every servo jump to its
+    stale Goal_Position; hold_current_pose() enables torque afterwards without a jump.
+    """
+    from lerobot.motors.feetech import OperatingMode
+    cfg = robot.config
+    robot.bus.disable_torque()
+    robot.bus.configure_motors()
+    for motor in robot.bus.motors:
+        robot.bus.write("Operating_Mode", motor, OperatingMode.POSITION.value)
+        robot.bus.write("P_Coefficient", motor, cfg.position_p_coefficient)
+        robot.bus.write("I_Coefficient", motor, cfg.position_i_coefficient)
+        robot.bus.write("D_Coefficient", motor, cfg.position_d_coefficient)
+        if motor == "gripper":
+            robot.bus.write("Max_Torque_Limit", motor, 500)
+            robot.bus.write("Protection_Current", motor, 250)
+            robot.bus.write("Overload_Torque", motor, 25)
+    for name, val in parse_p_gains(p_gains).items():
+        robot.bus.write("P_Coefficient", name, val)
+    print("[SO101Runner] Motor settings re-written.")
+
+
+def relax_gripper(robot: SO101Follower) -> None:
+    """
+    End of episode: set the gripper's target to where it IS.  If it closed on the cube it is
+    stalled against it at full effort (target "closed", cube in the way); that sustained
+    load is what latches the Overload fault.  Target == present removes the load at once
+    without opening the gripper (the cube is not dropped from a height).
+    """
+    try:
+        g = robot.bus.read("Present_Position", "gripper")
+        robot.bus.write("Goal_Position", "gripper", g)
+    except RuntimeError as e:
+        print(f"[SO101Runner] WARNING: could not relax the gripper: {str(e).splitlines()[0][:200]}")
 
 
 def release_torque(robot: SO101Follower) -> dict[str, str]:
@@ -301,7 +630,7 @@ def release_torque(robot: SO101Follower) -> dict[str, str]:
     return failed
 
 
-def reposition_arm(robot: SO101Follower, next_episode: int) -> None:
+def reposition_arm(robot: SO101Follower, next_episode: int, p_gains: list[str]) -> None:
     """Between episodes: release torque so the arm can be moved by hand, then re-hold it."""
     print()
     print("[SO101Runner] Episode finished. SUPPORT THE ARM: torque is about to be released "
@@ -319,7 +648,7 @@ def reposition_arm(robot: SO101Follower, next_episode: int) -> None:
           "and reset the scene.")
     input(f"[SO101Runner] When ready for episode {next_episode}, press ENTER to re-enable "
           f"torque where the arm is now and start (Ctrl-C to quit) ...")
-    hold_current_pose(robot)
+    hold_current_pose_or_recover(robot, p_gains)
     print("[SO101Runner] Torque re-enabled at the current pose.")
 
 
@@ -346,13 +675,25 @@ def load_instruction(task: str, data_dir: str, override: str | None) -> str:
 # ========================================================================== #
 
 def run_episode(robot: SO101Follower, client: PolicyTCPClient, instruction: str,
-                args, ep_idx: int) -> dict:
+                args, ep_idx: int, preview: "Preview", runlog: "RunLog") -> dict:
     client.new_episode()
     period = 1.0 / args.max_hz if args.max_hz > 0 else 0.0
 
     step = 0
     n_errors = 0
     lat_ms = []
+    last_cmd = None   # last target actually sent; the arm is holding it while we wait for the server
+    ep_jpeg_bits = ep_msg_bits = 0
+    ep_server_bits = None
+
+    def bits_text() -> str:
+        def kb(b):
+            return f"{b / 1e3:.1f} kb"
+        t = f"tx/req: jpeg {kb(client.last_jpeg_bits)}  msg {kb(client.last_msg_bits)}"
+        if client.last_server_tx_bits is not None:
+            t += f"  channel {kb(client.last_server_tx_bits)}"
+        t += f"   episode total: {ep_msg_bits / 1e6:.2f} Mb"
+        return t
     t_start = time.perf_counter()
 
     print(f"\n[SO101Runner] --- episode {ep_idx} (server episode "
@@ -369,13 +710,27 @@ def run_episode(robot: SO101Follower, client: PolicyTCPClient, instruction: str,
             cam_main = obs["main"]
             cam_aux = None if args.single_camera else obs["aux"]
             state = read_state(obs)   # same get_observation() call as the images
+            preview.show(cam_main, cam_aux,
+                         f"ep {ep_idx}  step {step}  requesting...", finish,
+                         sub=bits_text() if lat_ms else "")
 
             t_req = time.perf_counter()
             actions, horizon, status = client.request_action(
                 cam_main, cam_aux, instruction, state)
             lat_ms.append((time.perf_counter() - t_req) * 1000)
+            ep_jpeg_bits += client.last_jpeg_bits
+            ep_msg_bits += client.last_msg_bits
+            if client.last_server_tx_bits is not None:
+                ep_server_bits = (ep_server_bits or 0) + client.last_server_tx_bits
 
+            req_rec = {"episode": ep_idx, "step": step,
+                       "t": round(time.perf_counter() - t_start, 3),
+                       "latency_ms": round(lat_ms[-1], 1), "status": status,
+                       "state": [round(v, 3) for v in state],
+                       "jpeg_bits": client.last_jpeg_bits, "msg_bits": client.last_msg_bits,
+                       "server_tx_bits": client.last_server_tx_bits}
             if actions is None:
+                runlog.request(req_rec)
                 # Hold position: the servers' zero-vector fallback is a real
                 # pose on this arm, not a no-op.
                 n_errors += 1
@@ -392,12 +747,35 @@ def run_episode(robot: SO101Follower, client: PolicyTCPClient, instruction: str,
             # 1 / round-trip latency.
             n_exec = len(actions) if horizon is None else max(1, min(horizon, len(actions)))
 
+            # Blend the chunk edge: over the first --blend_steps steps slide linearly from the
+            # target the arm is holding (last command sent; the measured state on the first
+            # chunk) into the new chunk, instead of stepping straight to actions[0], which is
+            # often 4-14 deg away.  Blending from the held target rather than the measured
+            # state avoids commanding the gravity-sagged position (which would let it sag more).
+            # Off (0) by default so the no-blend baseline stays reproducible.
+            cmds = actions[:n_exec].copy()
+            nb = min(args.blend_steps, n_exec)
+            if nb > 0:
+                start = np.asarray(last_cmd if last_cmd is not None else state, dtype=np.float32)
+                for k in range(nb):
+                    alpha = (k + 1) / (nb + 1)
+                    cmds[k] = (1.0 - alpha) * start + alpha * actions[k]
+
+            req_rec.update({"chunk": np.round(actions, 3).tolist(), "n_exec": n_exec,
+                            "blend_steps": nb, "cmds": np.round(cmds, 3).tolist()})
+            runlog.request(req_rec)
+
             for k in range(n_exec):
                 if step >= args.max_steps or finish.pressed.is_set():
                     break
                 t_tick = time.perf_counter()
+                last_cmd = cmds[k]
                 if not args.dry_run:
-                    robot.send_action(to_action_dict(actions[k]))
+                    sent = robot.send_action(to_action_dict(cmds[k]))   # after the safety clamp
+                    last_cmd = np.array([sent[f"{n}.pos"] for n in MOTOR_ORDER], dtype=np.float32)
+                preview.show_live(robot, args,
+                                  f"ep {ep_idx}  step {step + 1}  chunk {k + 1}/{n_exec}  "
+                                  f"lat {lat_ms[-1]:.0f} ms", finish, sub=bits_text())
                 step += 1
                 if period:
                     dt = time.perf_counter() - t_tick
@@ -420,6 +798,8 @@ def run_episode(robot: SO101Follower, client: PolicyTCPClient, instruction: str,
         print("\n[SO101Runner] Episode interrupted by user.")
     finally:
         finish.stop()
+        if not args.dry_run:
+            relax_gripper(robot)
 
     finished = finish.pressed.is_set()
     if finished:
@@ -431,12 +811,19 @@ def run_episode(robot: SO101Follower, client: PolicyTCPClient, instruction: str,
     print(f"[SO101Runner] episode {ep_idx}: {step} steps in {elapsed:.1f}s "
           f"({hz:.1f} Hz)  mean round-trip {mean_lat:.0f} ms  "
           f"({len(lat_ms)} requests)")
+    nreq = max(len(lat_ms), 1)
+    print(f"[SO101Runner] uplink: {ep_msg_bits / 1e6:.2f} Mb total, "
+          f"{ep_msg_bits / nreq / 1e3:.1f} kb/request (JPEG {ep_jpeg_bits / nreq / 1e3:.1f} kb/request)"
+          + (f", channel {ep_server_bits / nreq / 1e3:.1f} kb/request" if ep_server_bits is not None else ""))
     return {"steps": step, "hz": hz, "mean_latency_ms": mean_lat,
-            "requests": len(lat_ms), "finished": finished}
+            "requests": len(lat_ms), "finished": finished,
+            "kb_per_req": ep_msg_bits / nreq / 1e3, "jpeg_kb_per_req": ep_jpeg_bits / nreq / 1e3,
+            "chan_kb_per_req": (ep_server_bits / nreq / 1e3) if ep_server_bits is not None else None}
 
 
 def main():
     args = parse_args()
+    runlog = RunLog(args.log_dir, args)          # first, so console.log has everything
     instruction = load_instruction(args.task, args.data_dir, args.instruction)
 
     print(f"[SO101Runner] Instruction : {instruction!r}")
@@ -445,6 +832,10 @@ def main():
           f"(must be TOP)")
     print(f"[SO101Runner] Safety clamp: max_relative_target="
           f"{args.max_relative_target}")
+    print(f"[SO101Runner] Temperature : "
+          f"{args.temperature if args.temperature is not None else 'server default'}")
+    print(f"[SO101Runner] Chunk-edge blend: "
+          f"{f'{args.blend_steps} steps' if args.blend_steps > 0 else 'off (baseline)'}")
     if args.dry_run:
         print("[SO101Runner] DRY RUN: actions are logged, never sent to the arm.")
     if args.single_camera:
@@ -456,23 +847,36 @@ def main():
     # collection.  Re-running calibration shifts the frame the policy's actions
     # are expressed in and silently invalidates the model.
     robot.connect(calibrate=False)
+    apply_p_gains(robot, args.p_gain)
 
     client = PolicyTCPClient(args.server_host, args.server_port,
                              jpeg_quality=args.jpeg_quality,
-                             timeout_s=args.timeout_s)
+                             timeout_s=args.timeout_s,
+                             temperature=args.temperature)
 
+    preview = Preview(args.show, args.show_scale, record_dir=args.record,
+                      tag=f"p{args.server_port}")
     results = []
     try:
         for ep in range(1, args.episodes + 1):
             if ep > 1 and not args.keep_torque:
-                reposition_arm(robot, ep)        # release torque -> move arm/scene -> re-hold
+                reposition_arm(robot, ep, args.p_gain)   # release torque -> move arm/scene -> re-hold
             elif ep > 1 or not args.no_prompt:
                 input(f"\n[SO101Runner] Reset the scene for episode {ep}, "
                       f"then press ENTER (Ctrl-C to quit) ...")
-            results.append(run_episode(robot, client, instruction, args, ep))
+            preview.start_episode(ep)
+            try:
+                results.append(run_episode(robot, client, instruction, args, ep, preview, runlog))
+            finally:
+                preview.end_episode()
+            if len(results) == ep:
+                runlog.episode({"episode": ep, **{k: (round(v, 3) if isinstance(v, float) else v)
+                                                  for k, v in results[-1].items()},
+                                "video": preview.path or ""})
     except KeyboardInterrupt:
         print("\n[SO101Runner] Stopped by user.")
     finally:
+        preview.close()
         client.close()
         try:
             robot.disconnect()
@@ -484,12 +888,17 @@ def main():
 
     if results:
         print("\n" + "=" * 62)
-        print(f"{'episode':>8}{'steps':>8}{'reqs':>8}{'Hz':>8}{'latency ms':>14}{'finished':>10}")
+        print(f"{'episode':>8}{'steps':>8}{'reqs':>8}{'Hz':>8}{'latency ms':>14}"
+              f"{'kb/req':>9}{'jpeg kb':>9}{'finished':>10}")
         for i, r in enumerate(results, 1):
             print(f"{i:>8}{r['steps']:>8}{r['requests']:>8}"
-                  f"{r['hz']:>8.1f}{r['mean_latency_ms']:>14.0f}{'yes' if r['finished'] else 'no':>10}")
+                  f"{r['hz']:>8.1f}{r['mean_latency_ms']:>14.0f}"
+                  f"{r['kb_per_req']:>9.1f}{r['jpeg_kb_per_req']:>9.1f}{'yes' if r['finished'] else 'no':>10}")
         n_fin = sum(r["finished"] for r in results)
         print(f"Marked finished with the right arrow: {n_fin}/{len(results)}")
+    if runlog.enabled:
+        print(f"[SO101Runner] Log: {runlog.dir}")
+    runlog.close()
 
 
 # ========================================================================== #
@@ -522,6 +931,14 @@ def parse_args():
                    help="Per-step clamp on |goal - present|, in action units. "
                         "Demos peaked at 3.9 (joints) / 5.4 (gripper).")
     p.add_argument("--max_consecutive_errors", type=int, default=5)
+    p.add_argument("--blend_steps", type=int, default=0,
+                   help="Smooth each chunk edge: over the first N steps of a new chunk, slide "
+                        "linearly from the currently held target into the chunk (0 = off, "
+                        "the baseline). 5 = 1/6 s at 30 Hz.")
+    p.add_argument("--p_gain", type=str, nargs="*", default=[],
+                   help="Per-joint P_Coefficient overrides, e.g. --p_gain shoulder_lift=32 "
+                        "(lerobot default is 16 for all joints; 16 is too soft for "
+                        "shoulder_lift to lower the arm onto the cube).")
 
     # Policy server
     p.add_argument("--server_host", type=str, default="127.0.0.1")
@@ -529,6 +946,9 @@ def parse_args():
                    help="5555 = vla_server.py direct; point at semcom_server.py "
                         "to insert the SemCom pipeline later.")
     p.add_argument("--jpeg_quality", type=int, default=85)
+    p.add_argument("--temperature", type=float, default=None,
+                   help="Policy sampling temperature sent with every request (needs vla_server "
+                        "with per-request temperature). Omit = server default (0 = greedy).")
     p.add_argument("--timeout_s", type=float, default=30.0)
 
     # Task / rollout
@@ -551,6 +971,17 @@ def parse_args():
                         "send_action -- the arm does not move. Use this to "
                         "inspect action values before trusting them.")
     p.add_argument("--verbose", action="store_true")
+    p.add_argument("--show", action="store_true",
+                   help="Live window of the wrist and top camera frames (what the policy sees). "
+                        "RIGHT ARROW in that window also marks the task finished.")
+    p.add_argument("--log_dir", type=str, default="outputs/so101_runs",
+                   help="Save console.log, requests.jsonl (every chunk), episodes.csv and "
+                        "args.json in a new folder per run here. '' disables.")
+    p.add_argument("--record", type=str, default=None, metavar="DIR",
+                   help="Save the preview (with overlay) as one real-time MP4 per episode in DIR, "
+                        "e.g. outputs/so101_videos. Works with or without --show.")
+    p.add_argument("--show_scale", type=float, default=0.6,
+                   help="Size of the --show window relative to the camera resolution")
 
     return p.parse_args()
 
