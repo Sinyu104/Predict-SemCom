@@ -48,6 +48,16 @@ Full fine-tune (all params — like `lerobot-train --policy.type=pi0_fast`):
     # Needs much more VRAM/host RAM than LoRA (fp32 AdamW: params + 2 moments,
     # ~3x model size, sharded via FSDP). Checkpoints write full_weights.pt.
 
+Fine-tune on demos + DAgger corrections (multi-task only):
+    python server/pi0fast_server.py \\
+        --model_dir /path/to/pi0-fast \\
+        --tasks all \\
+        --finetune_output outputs/pi0fast_finetuned \\
+        --dagger_episodes_per_task 10
+    # Reads data/<task>/dagger.hdf5 each epoch and mixes it with demos.hdf5
+    # (its own per-epoch cap, never held out for validation). Repeat with
+    # --dagger_files dagger.hdf5 dagger_round1.hdf5 as more rounds accumulate.
+
 Resume from checkpoint:
     python server/pi0fast_server.py \\
         --resume_from outputs/pi0fast_finetuned/checkpoint_epoch5 \\
@@ -64,7 +74,6 @@ import argparse
 import json
 import os
 import re
-import shutil
 import sys
 
 import h5py
@@ -203,10 +212,14 @@ def compute_action_stats(dataset):
         for a in dataset._acts:
             _upd(a)
     elif hasattr(dataset, "_task_meta"):                      # MultiTaskDemoDataset
-        for hdf5_path, _instr, ep_keys, _lens in dataset._task_meta:
-            with h5py.File(hdf5_path, "r") as f:
-                for k in ep_keys:
-                    _upd(f[k]["actions"])
+        for _instr, train_refs, _lens, _cap in dataset._task_meta:
+            by_file = {}
+            for hdf5_path, ep_key in train_refs:
+                by_file.setdefault(hdf5_path, []).append(ep_key)
+            for hdf5_path, ep_keys in by_file.items():
+                with h5py.File(hdf5_path, "r") as f:
+                    for k in ep_keys:
+                        _upd(f[k]["actions"])
     else:
         raise ValueError("compute_action_stats: unsupported dataset type "
                          f"{type(dataset).__name__}")
@@ -216,7 +229,47 @@ def compute_action_stats(dataset):
     return lo.astype(np.float32), hi.astype(np.float32)
 
 
-def save_norm_stats(out_dir, action_low, action_high, action_order=None):
+def compute_state_stats(dataset):
+    """Per-dim [min, max] over ALL observations_state in the train episodes
+    (MultiTaskDemoDataset only). NaN/inf entries are ignored for the range and
+    counted, so one bad frame cannot poison the stats. Returns
+    (low, high, n_nonfinite, n_total)."""
+    lo = hi = None
+    n_bad = n_tot = 0
+    by_file = {}
+    for _instr, train_refs, _lens, _cap in dataset._task_meta:
+        for hdf5_path, ep_key in train_refs:
+            by_file.setdefault(hdf5_path, []).append(ep_key)
+    for hdf5_path, ep_keys in by_file.items():
+        with h5py.File(hdf5_path, "r") as f:
+            for k in ep_keys:
+                a = np.asarray(f[k]["observations_state"], dtype=np.float64)
+                fin = np.isfinite(a)
+                n_bad += int((~fin).sum()); n_tot += a.size
+                if not fin.any():
+                    continue
+                a = np.where(fin, a, np.nan)
+                amin, amax = np.nanmin(a, axis=0), np.nanmax(a, axis=0)
+                lo = amin if lo is None else np.fmin(lo, amin)
+                hi = amax if hi is None else np.fmax(hi, amax)
+    rng = hi - lo
+    hi = np.where(rng < 1e-6, lo + 1.0, hi)
+    return lo.astype(np.float32), hi.astype(np.float32), n_bad, n_tot
+
+
+def discretize_state(states, state_low, state_high):
+    """(B, D) raw joint state -> (B, D) int bins in [0, 255], identical to
+    lerobot's Pi0FastPrepareStateTokenizerProcessorStep after min/max
+    normalisation to [-1, 1]."""
+    s  = np.asarray(states, dtype=np.float64)
+    lo = np.asarray(state_low, dtype=np.float64)
+    hi = np.asarray(state_high, dtype=np.float64)
+    n  = np.clip(2.0 * (s - lo) / (hi - lo) - 1.0, -1.0, 1.0)
+    return np.digitize(n, bins=np.linspace(-1, 1, 256 + 1)[:-1]) - 1
+
+
+def save_norm_stats(out_dir, action_low, action_high, action_order=None,
+                    state_low=None, state_high=None):
     """Persist normalisation stats next to the checkpoint as norm_stats.json, so
     inference (vla_server.py) denormalises with EXACTLY these numbers rather than
     recomputing or hardcoding — a train/infer mismatch reintroduces a silent
@@ -228,6 +281,11 @@ def save_norm_stats(out_dir, action_low, action_high, action_order=None):
     }
     if action_order is not None:
         stats["action_order"] = list(action_order)
+    if state_low is not None and state_high is not None:
+        stats["state_low"]  = [float(x) for x in state_low]
+        stats["state_high"] = [float(x) for x in state_high]
+        stats["uses_state"] = True
+        stats["state_normalization"] = "affine_per_dim_[-1,1]_then_256_bins"
     with open(os.path.join(out_dir, "norm_stats.json"), "w") as f:
         json.dump(stats, f, indent=2)
 
@@ -269,6 +327,7 @@ def build_language_tokens_batch(
     state_dim:    int,
     policy,
     device,
+    states_disc=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Tokenise a list of (possibly different) instructions and stack into a batch.
@@ -282,8 +341,10 @@ def build_language_tokens_batch(
     state_str = " ".join(map(str, disc))
 
     ids_list, mask_list = [], []
-    for instr in instructions:
+    for i, instr in enumerate(instructions):
         cleaned = instr.strip().replace("_", " ").replace("\n", " ")
+        if states_disc is not None:
+            state_str = " ".join(map(str, states_disc[i].tolist()))
         prompt  = f"Task: {cleaned}, State: {state_str};\n"
         enc = pali_tok(prompt, return_tensors="pt", padding="max_length",
                        max_length=tok_max, truncation=True)
@@ -396,6 +457,36 @@ class MultiTaskDemoDataset(torch.utils.data.Dataset):
     __getitem__: reads only the requested frame directly from HDF5 on disk.
 
     RAM usage: ~zero for data (only frame index metadata).
+
+    Multi-version demo pooling (optional): demo_files lists every filename
+    under a task_dir that holds EXPERT demonstrations (e.g.
+    ("demos_v1.hdf5", "demos_v2.hdf5") for two separate collection rounds).
+    All of them are pooled into ONE combined set of episodes per task BEFORE
+    the train/val split, so val_split is applied once across the union —
+    avoids any file-boundary bias and keeps one coherent held-out set per
+    task regardless of how many rounds contributed to it. Default is the
+    single-file ("demos.hdf5",) case, unchanged from before.
+
+    DAgger aggregation (optional): if dagger_episodes_per_task > 0, each
+    dagger file under a task_dir is registered as its own pool with its own
+    per-epoch cap, mixed alongside demos.hdf5 so every epoch samples from
+    both expert demos and on-policy corrections (D <- D u D_new). Mirrors
+    openvla_server.py's MultiTaskStepDataset — training on DAgger data ALONE
+    there dropped success 45% -> 10% (2026-08, epochs 24/25) because DAgger
+    data is failure-states only. DAgger pools are never split for validation
+    (see apply_val_split below): they're usually small correction batches,
+    and val_loss should track fit to the expert demonstrations.
+
+    Gripper-transition oversampling (optional): if 0 < non_transition_prob < 1,
+    a chunk-start position t is ALWAYS kept when a gripper flip
+    (|diff(actions[:,6])| > 0.5) occurs within the SHORT window
+    [t, t+transition_lookahead) right after t — i.e. only start positions a
+    few steps before the close/open event, not merely somewhere within the
+    (much longer) chunk_size window that gets fed to the model. All other
+    start positions are kept with probability non_transition_prob. This
+    rebalances the small fraction of chunks that begin near a grasp event,
+    without diluting the effect by counting a transition buried deep inside
+    an otherwise-irrelevant 30-step chunk.
     """
 
     def __init__(
@@ -406,23 +497,53 @@ class MultiTaskDemoDataset(torch.utils.data.Dataset):
         frame_stride:       int = 1,
         val_split:          float = 0.0,
         val_seed:           int = 0,
+        demo_files:         tuple = ("demos.hdf5",),
+        dagger_episodes_per_task: int = 0,
+        dagger_files:       tuple = ("dagger.hdf5",),
+        non_transition_prob: float = 0.0,
+        transition_lookahead: int = 16,
+        use_state:          bool = False,
+        gripper_dim:        int = 6,
+        gripper_delta:      float = 0.5,
     ):
+        self.use_state           = use_state
+        self.gripper_dim         = gripper_dim
+        self.gripper_delta       = gripper_delta
         self.chunk_size          = chunk_size
         self.n_episodes_per_task = n_episodes_per_task
         self.frame_stride        = frame_stride
         self.val_split           = val_split
+        self.non_transition_prob  = non_transition_prob
+        self.transition_lookahead = transition_lookahead
 
         # Metadata only — no pixel arrays loaded
-        self._task_meta  = []   # list of (hdf5_path, instruction, train_ep_keys, ep_lengths)
+        self._task_meta  = []   # list of (instruction, train_refs, ep_lengths, n_cap)
+                                 # train_refs: list of (hdf5_path, ep_key)
+                                 # ep_lengths: {(hdf5_path, ep_key): length}
         self._handles    = {}   # hdf5_path → open h5py.File (opened lazily)
         self.samples     = []   # populated by resample() — training samples only
         self.val_samples = []   # fixed held-out samples, built once here
 
+        def _scan(hdf5_path):
+            """Return {ep_key: length} for every usable episode in hdf5_path."""
+            with h5py.File(hdf5_path, "r") as f:
+                ep_keys = sorted(
+                    [k for k in f.keys()
+                     if "observations_cam1" in f[k] and "actions" in f[k]
+                     and (not use_state or (
+                         "observations_state" in f[k]
+                         and len(f[k]["observations_state"]) == len(f[k]["actions"])))],
+                    key=lambda k: int(k.split("_")[1]),
+                )
+                return {k: len(f[k]["actions"]) for k in ep_keys}
+
         for task_dir in task_dirs:
-            hdf5_path = os.path.join(task_dir, "demos.hdf5")
             json_path = os.path.join(task_dir, "task.json")
-            if not os.path.isfile(hdf5_path):
-                print(f"[MultiTaskDemoDataset] Skipping {task_dir}: no demos.hdf5")
+            existing_demo_files = [f for f in demo_files
+                                    if os.path.isfile(os.path.join(task_dir, f))]
+            if not existing_demo_files:
+                print(f"[MultiTaskDemoDataset] Skipping {task_dir}: "
+                      f"none of {demo_files} found")
                 continue
             if not os.path.isfile(json_path):
                 raise FileNotFoundError(f"task.json not found in {task_dir}")
@@ -430,57 +551,118 @@ class MultiTaskDemoDataset(torch.utils.data.Dataset):
             with open(json_path) as jf:
                 instruction = json.load(jf).get("instruction", "")
 
-            with h5py.File(hdf5_path, "r") as f:
-                ep_keys = sorted(
-                    [k for k in f.keys()
-                     if "observations_cam1" in f[k] and "actions" in f[k]],
-                    key=lambda k: int(k.split("_")[1]),
-                )
-                ep_lengths = {k: len(f[k]["actions"]) for k in ep_keys}
+            # Pool ALL demo files together (e.g. demos_v1.hdf5 + demos_v2.hdf5
+            # from separate collection rounds) into one combined set of
+            # episodes, so val_split is applied ONCE across the union rather
+            # than separately per file (see class docstring).
+            all_refs   = []   # list of (hdf5_path, ep_key)
+            ep_lengths = {}   # (hdf5_path, ep_key) -> length
+            for fname in demo_files:
+                hdf5_path = os.path.join(task_dir, fname)
+                if not os.path.isfile(hdf5_path):
+                    print(f"[MultiTaskDemoDataset] {task_dir}: no {fname}, skipping")
+                    continue
+                lengths = _scan(hdf5_path)
+                for ep_key, length in lengths.items():
+                    ref = (hdf5_path, ep_key)
+                    all_refs.append(ref)
+                    ep_lengths[ref] = length
+                print(f"[MultiTaskDemoDataset] Scanned {hdf5_path}: {len(lengths)} episodes")
 
             # Episode-level split (not frame-level): chunks within an episode
             # overlap, so splitting by frame would leak near-identical windows
             # into both train and val. Fixed seed independent of the training
             # epoch RNG so the held-out episodes never change across epochs —
             # that's what makes val_loss comparable epoch-to-epoch.
-            if val_split > 0 and len(ep_keys) > 1:
-                shuffled = list(ep_keys)
+            if val_split > 0 and len(all_refs) > 1:
+                shuffled = list(all_refs)
                 np.random.default_rng(val_seed).shuffle(shuffled)
-                n_val         = max(1, round(len(shuffled) * val_split))
-                val_ep_keys   = shuffled[:n_val]
-                train_ep_keys = shuffled[n_val:]
+                n_val     = max(1, round(len(shuffled) * val_split))
+                val_refs  = shuffled[:n_val]
+                train_refs = shuffled[n_val:]
             else:
-                val_ep_keys, train_ep_keys = [], ep_keys
+                val_refs, train_refs = [], all_refs
 
-            self._task_meta.append((hdf5_path, instruction, train_ep_keys, ep_lengths))
+            self._task_meta.append((instruction, train_refs, ep_lengths, n_episodes_per_task))
 
-            for ep_key in val_ep_keys:
-                T = ep_lengths[ep_key]
+            for (hdf5_path, ep_key) in val_refs:
+                T = ep_lengths[(hdf5_path, ep_key)]
                 for t in range(0, T - self.chunk_size, self.frame_stride):
                     self.val_samples.append((hdf5_path, ep_key, t, instruction))
 
-            print(f"[MultiTaskDemoDataset] Scanned {hdf5_path}: "
-                  f"{len(ep_keys)} episodes "
-                  f"({len(train_ep_keys)} train / {len(val_ep_keys)} val)")
+            print(f"[MultiTaskDemoDataset] {task_dir}: pooled {len(all_refs)} episodes "
+                  f"across {len(existing_demo_files)} file(s) "
+                  f"({len(train_refs)} train / {len(val_refs)} val)  "
+                  f"cap={n_episodes_per_task}/epoch")
 
-        print(f"[MultiTaskDemoDataset] {len(self._task_meta)} tasks ready, "
+            # One pool per DAgger generation, each with its own per-epoch cap,
+            # so successive collection rounds accumulate instead of the newest
+            # round replacing the previous one. Never split for validation
+            # (see class docstring) — DAgger pools stay entirely in train.
+            if dagger_episodes_per_task > 0:
+                for fname in dagger_files:
+                    hdf5_path = os.path.join(task_dir, fname)
+                    if not os.path.isfile(hdf5_path):
+                        print(f"[MultiTaskDemoDataset] {task_dir}: no {fname}, skipping that pool")
+                        continue
+                    lengths = _scan(hdf5_path)
+                    refs_d       = [(hdf5_path, k) for k in lengths]
+                    ep_lengths_d = {(hdf5_path, k): v for k, v in lengths.items()}
+                    self._task_meta.append(
+                        (instruction, refs_d, ep_lengths_d, dagger_episodes_per_task))
+                    print(f"[MultiTaskDemoDataset] Scanned {hdf5_path}: "
+                          f"{len(lengths)} episodes  cap={dagger_episodes_per_task}/epoch")
+
+        print(f"[MultiTaskDemoDataset] {len(self._task_meta)} pools ready, "
               f"{len(self.val_samples)} fixed validation samples. "
               f"Call resample(epoch) to build the training sample index.")
 
     def resample(self, epoch: int):
-        """Randomly select n_episodes_per_task TRAIN episodes per task for this epoch."""
+        """Randomly select up to n_cap TRAIN episodes per pool for this epoch."""
         rng = np.random.default_rng(epoch)
         self.samples = []   # (hdf5_path, ep_key, t, instruction)
-        for hdf5_path, instruction, train_ep_keys, ep_lengths in self._task_meta:
-            n = min(self.n_episodes_per_task, len(train_ep_keys))
-            chosen = rng.choice(train_ep_keys, size=n, replace=False)
-            for ep_key in chosen:
-                T = ep_lengths[ep_key]
+        for instruction, train_refs, ep_lengths, n_cap in self._task_meta:
+            n = min(n_cap, len(train_refs))
+            idx = rng.choice(len(train_refs), size=n, replace=False)
+            for i in idx:
+                hdf5_path, ep_key = train_refs[i]
+                T = ep_lengths[(hdf5_path, ep_key)]
                 for t in range(0, T - self.chunk_size, self.frame_stride):
                     self.samples.append((hdf5_path, ep_key, t, instruction))
+
+        # Gripper-transition oversampling: keep ALL chunk-starts within
+        # transition_lookahead of a gripper flip; keep the rest with
+        # prob=non_transition_prob. Checked on a short lookahead right after
+        # t, NOT across the full chunk_size window, so a transition buried
+        # deep inside an otherwise-irrelevant chunk doesn't count.
+        if 0.0 < self.non_transition_prob < 1.0:
+            keep = []
+            n_transition = 0
+            rand_vals = rng.random(len(self.samples))
+            grip_cache = {}   # (path, ep_key) -> gripper action column, read once
+            for i, (hdf5_path, ep_key, t, instruction) in enumerate(self.samples):
+                gk = (hdf5_path, ep_key)
+                if gk not in grip_cache:
+                    f = self._get_handle(hdf5_path)
+                    grip_cache[gk] = np.asarray(
+                        f[ep_key]["actions"][:, self.gripper_dim], dtype=np.float32)
+                grip = grip_cache[gk][t : t + self.transition_lookahead]
+                is_transition = grip.size > 1 and (grip.max() - grip.min()) > self.gripper_delta
+                if is_transition:
+                    keep.append(self.samples[i]); n_transition += 1
+                elif rand_vals[i] < self.non_transition_prob:
+                    keep.append(self.samples[i])
+            self.samples = keep
+            print(f"[MultiTaskDemoDataset] non_transition_prob={self.non_transition_prob:.2f}: "
+                  f"{n_transition} transition-adjacent kept of {len(self.samples)} total "
+                  f"({100*n_transition/max(len(self.samples),1):.1f}% transition-adjacent)")
+
+        n_dagger = sum(1 for s in self.samples
+                       if os.path.basename(s[0]).startswith("dagger"))
+        extra = (f", {n_dagger} from dagger pools "
+                 f"({100*n_dagger/max(len(self.samples),1):.1f}%)") if n_dagger else ""
         print(f"[MultiTaskDemoDataset] Epoch resampled: "
-              f"{len(self.samples)} samples "
-              f"({self.n_episodes_per_task} eps/task)")
+              f"{len(self.samples)} samples from {len(self._task_meta)} pools{extra}")
 
     def _get_handle(self, hdf5_path: str):
         if hdf5_path not in self._handles:
@@ -505,6 +687,10 @@ class MultiTaskDemoDataset(torch.utils.data.Dataset):
             chunk = np.concatenate([chunk, pad], axis=0)
         act_chunk = torch.from_numpy(chunk)
 
+        if self.use_state:
+            state = torch.from_numpy(
+                np.array(f[ep_key]["observations_state"][t], dtype=np.float32))
+            return cam1, cam2, act_chunk, instruction, state
         return cam1, cam2, act_chunk, instruction
 
     def __getitem__(self, idx):
@@ -558,7 +744,9 @@ def finetune_pi0fast(args):
     world_size = int(os.environ.get("WORLD_SIZE", 1))
 
     if world_size > 1:
-        dist.init_process_group(backend="nccl")
+        import datetime as _dt
+        # 10-min default killed job 5812678 when one rank stalled (slow I/O?)
+        dist.init_process_group(backend="nccl", timeout=_dt.timedelta(minutes=60))
 
     device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
 
@@ -637,6 +825,22 @@ def finetune_pi0fast(args):
             else:
                 log(f"[finetune] WARNING: no full_weights.pt found at {full_pt}")
     else:
+        # ── Load a full-finetune checkpoint as the FROZEN base (optional) ── #
+        # Lets a small, targeted LoRA adjustment build on top of a prior full
+        # fine-tune (e.g. epoch8) instead of the raw pretrained model — only
+        # applies when resume_from has full_weights.pt but no lora_weights.pt
+        # (a real LoRA resume, handled below, takes precedence).
+        if args.resume_from:
+            full_pt = os.path.join(args.resume_from, "full_weights.pt")
+            lora_pt_check = os.path.join(args.resume_from, "lora_weights.pt")
+            if os.path.isfile(full_pt) and not os.path.isfile(lora_pt_check):
+                resume_sd = torch.load(full_pt, map_location="cpu")
+                missing, unexpected = policy.load_state_dict(resume_sd, strict=False)
+                log(f"[finetune] Loaded FULL weights from {full_pt} as the FROZEN base "
+                    f"(missing={len(missing)}, unexpected={len(unexpected)}) — "
+                    f"a fresh LoRA adapter will fine-tune a small part on top of it.")
+                del resume_sd
+
         # ── Freeze everything first ───────────────────────────────────── #
         for p in policy.parameters():
             p.requires_grad_(False)
@@ -673,7 +877,7 @@ def finetune_pi0fast(args):
             attn.o_proj = LoRALinear(attn.o_proj, lora_rank, lora_alpha)
         pali.lm_head = LoRALinear(pali.lm_head, lora_rank, lora_alpha)
 
-        # ── Load LoRA weights from previous checkpoint (if resuming) ──── #
+        # ── Load LoRA weights from previous checkpoint (if resuming an actual LoRA run) ── #
         if args.resume_from:
             lora_pt = os.path.join(args.resume_from, "lora_weights.pt")
             if os.path.isfile(lora_pt):
@@ -684,8 +888,10 @@ def finetune_pi0fast(args):
                     if k in lora_params and not lora_params[k].data.copy_(v) is None
                 )
                 log(f"[finetune] Resumed {loaded} LoRA tensors from {lora_pt}")
-            else:
+            elif not os.path.isfile(os.path.join(args.resume_from, "full_weights.pt")):
                 log(f"[finetune] WARNING: no lora_weights.pt found at {lora_pt}")
+            # else: resuming from a full-finetune checkpoint (handled above) —
+            # fresh randomly-initialized LoRA adapters are expected here.
 
     n_train = sum(p.numel() for p in policy.parameters() if p.requires_grad)
     n_total = sum(p.numel() for p in policy.parameters())
@@ -741,13 +947,28 @@ def finetune_pi0fast(args):
             n_episodes_per_task  = args.episodes_per_task,
             frame_stride         = args.frame_stride,
             val_split            = args.val_split,
+            demo_files           = tuple(args.demo_files),
+            dagger_episodes_per_task = args.dagger_episodes_per_task,
+            dagger_files         = tuple(args.dagger_files),
+            non_transition_prob  = args.non_transition_prob,
+            transition_lookahead = args.transition_lookahead,
+            use_state            = args.use_state,
+            gripper_dim          = args.gripper_dim,
+            gripper_delta        = args.gripper_delta,
         )
         multi_task = True
         val_dataset = MultiTaskValView(dataset) if args.val_split > 0 else None
         log(f"[finetune] Multi-task: {len(task_names)} tasks, "
-            f"{args.episodes_per_task} eps/task per epoch"
-            + (f", val_split={args.val_split}" if args.val_split > 0 else ""))
+            f"{args.episodes_per_task} eps/task per epoch, demo_files={args.demo_files}"
+            + (f", val_split={args.val_split}" if args.val_split > 0 else "")
+            + (f", dagger={args.dagger_episodes_per_task} eps/task from {args.dagger_files}"
+               if args.dagger_episodes_per_task > 0 else "")
+            + (f", non_transition_prob={args.non_transition_prob} "
+               f"(lookahead={args.transition_lookahead})"
+               if args.non_transition_prob > 0 else ""))
     else:
+        if args.use_state:
+            raise ValueError("--use_state is only implemented for --tasks (multi-task) mode")
         dataset    = DemoDataset(
             path         = args.demo_data,
             chunk_size   = args.chunk_size,
@@ -758,6 +979,12 @@ def finetune_pi0fast(args):
         if args.val_split > 0:
             log("[finetune] WARNING: --val_split is only implemented for --tasks "
                 "(multi-task) mode; ignoring for this single-task run.")
+        if args.dagger_episodes_per_task > 0:
+            log("[finetune] WARNING: --dagger_episodes_per_task is only implemented "
+                "for --tasks (multi-task) mode; ignoring for this single-task run.")
+        if args.non_transition_prob > 0:
+            log("[finetune] WARNING: --non_transition_prob is only implemented "
+                "for --tasks (multi-task) mode; ignoring for this single-task run.")
 
     # ── Action normalisation stats (per-dim min/max over the FULL dataset) ── #
     # The FAST tokenizer needs actions in ~[-1,1]; raw values overflow it and floor
@@ -765,12 +992,46 @@ def finetune_pi0fast(args):
     # min/max over EVERY episode (not a per-epoch subset), normalise targets at
     # tokenise time, and persist the stats with the checkpoint so inference
     # denormalises with exactly these numbers.
-    action_low, action_high = compute_action_stats(dataset)
+    pinned = None
+    if args.norm_stats_from:
+        # Reuse the base checkpoint's ranges so the token meaning it learned is
+        # unchanged; values outside them (e.g. new DAgger extremes) normalise
+        # slightly past +/-1 for actions and saturate the 256 state bins.
+        with open(args.norm_stats_from) as f:
+            pinned = json.load(f)
+        action_low  = np.asarray(pinned["action_low"],  dtype=np.float32)
+        action_high = np.asarray(pinned["action_high"], dtype=np.float32)
+        data_low, data_high = compute_action_stats(dataset)
+        log(f"[finetune] Action normalisation PINNED from {args.norm_stats_from}; "
+            f"data min/max shown for comparison:")
+    else:
+        action_low, action_high = compute_action_stats(dataset)
+        data_low, data_high = action_low, action_high
     action_dim = len(action_low)
-    log(f"[finetune] Action normalisation to [-1,1] (per-dim, full dataset), "
-        f"action_dim={action_dim}:")
+    log(f"[finetune] Action normalisation to [-1,1] (per-dim), action_dim={action_dim}:")
     for d in range(action_dim):
-        log(f"           dim{d}: [{action_low[d]:+.4f}, {action_high[d]:+.4f}]")
+        log(f"           dim{d}: [{action_low[d]:+.4f}, {action_high[d]:+.4f}]"
+            f"   data [{data_low[d]:+.4f}, {data_high[d]:+.4f}]")
+
+    state_low = state_high = None
+    if args.use_state and pinned is not None:
+        if "state_low" not in pinned:
+            raise ValueError(f"{args.norm_stats_from} has no state_low/state_high; "
+                             "it came from a run without --use_state")
+        state_low  = np.asarray(pinned["state_low"],  dtype=np.float32)
+        state_high = np.asarray(pinned["state_high"], dtype=np.float32)
+        log(f"[finetune] State normalisation PINNED from {args.norm_stats_from}:")
+        for d in range(len(state_low)):
+            log(f"           dim{d}: [{state_low[d]:+.4f}, {state_high[d]:+.4f}]")
+    elif args.use_state:
+        state_low, state_high, n_bad, n_tot = compute_state_stats(dataset)
+        if len(state_low) != args.state_dim:
+            raise ValueError(f"observations_state has {len(state_low)} dims but "
+                             f"--state_dim={args.state_dim}")
+        log(f"[finetune] State fed into the prompt (observations_state), per-dim "
+            f"min/max over train episodes; non-finite entries: {n_bad}/{n_tot}:")
+        for d in range(len(state_low)):
+            log(f"           dim{d}: [{state_low[d]:+.4f}, {state_high[d]:+.4f}]")
 
     # ── Optimizer and scheduler ──────────────────────────────────────── #
     total_epochs = start_epoch + args.epochs
@@ -787,15 +1048,39 @@ def finetune_pi0fast(args):
             state = torch.load(state_path, map_location="cpu")
             try:
                 optimizer.load_state_dict(state["optimizer"])
-                scheduler.load_state_dict(state["scheduler"])
-                log(f"[finetune] Restored optimizer + scheduler from {state_path}")
-            except ValueError:
-                log(f"[finetune] Optimizer state mismatch (LoRA structure changed) — starting fresh optimizer")
+                # Under FSDP FULL_SHARD, plain optimizer.load_state_dict() does NOT
+                # validate per-param shard shapes — a mismatch (e.g. two separately
+                # launched jobs sharding the same logical model slightly differently)
+                # loads "successfully" here and only crashes later, deep inside
+                # optimizer.step()'s Adam math (RuntimeError: size of tensor a != b).
+                # Check shapes now, before training starts, so a mismatch falls back
+                # to a fresh optimizer instead of burning a training step first.
+                for p, st in optimizer.state.items():
+                    for key in ("exp_avg", "exp_avg_sq"):
+                        if key in st and st[key].shape != p.shape:
+                            raise RuntimeError(
+                                f"{key} shape {tuple(st[key].shape)} != "
+                                f"param shape {tuple(p.shape)} (FSDP shard mismatch)")
+                log(f"[finetune] Restored optimizer state from {state_path}")
+            except (ValueError, RuntimeError) as e:
+                optimizer.state.clear()
+                log(f"[finetune] Optimizer state mismatch ({e}) — starting fresh optimizer state")
+            # Scheduler state is plain Python scalars (last_epoch, base_lrs) with
+            # no FSDP-sharded tensors, so restore it independently of whether the
+            # optimizer per-param moment tensors matched above — otherwise a
+            # shard mismatch would also wrongly reset the LR schedule to epoch 0.
+            scheduler.load_state_dict(state["scheduler"])
+            log(f"[finetune] Restored scheduler from {state_path} "
+                f"(resuming LR schedule at epoch {state.get('epoch')})")
 
     # ── Shared batch → loss (used by both the training and validation loops) ── #
     def compute_batch_loss(batch_data):
+        states = None
         if multi_task:
-            cam1_imgs, cam2_imgs, action_chunks, instructions = batch_data
+            if args.use_state:
+                cam1_imgs, cam2_imgs, action_chunks, instructions, states = batch_data
+            else:
+                cam1_imgs, cam2_imgs, action_chunks, instructions = batch_data
         else:
             cam1_imgs, cam2_imgs, action_chunks = batch_data
             instructions = None
@@ -813,8 +1098,11 @@ def finetune_pi0fast(args):
         act_masks  = act_masks.to(device)
 
         if multi_task:
+            states_disc = (discretize_state(states.numpy(), state_low, state_high)
+                           if states is not None else None)
             lang_ids, lang_masks = build_language_tokens_batch(
                 list(instructions), args.state_dim, raw_policy, device,
+                states_disc=states_disc,
             )
         else:
             lang_ids, lang_masks = build_language_tokens(
@@ -832,9 +1120,30 @@ def finetune_pi0fast(args):
         loss, loss_dict = policy(batch)
         return loss, loss_dict, B
 
+    # ── Bad-sample guard ─────────────────────────────────────────────── #
+    # A NaN/inf/absurd action (or state) reaching the FAST tokenizer crashes it
+    # (astype(int) -> chr() OverflowError) BEFORE the loss-level NaN check can
+    # run. Check the raw batch first; the verdict is all-reduced so every rank
+    # skips the same step (FSDP needs all ranks in lockstep).
+    lo_t = torch.as_tensor(action_low,  dtype=torch.float32)
+    hi_t = torch.as_tensor(action_high, dtype=torch.float32)
+
+    def batch_is_bad(batch_data):
+        a = batch_data[2].float()
+        a_norm = 2.0 * (a - lo_t) / (hi_t - lo_t) - 1.0
+        bad = (not torch.isfinite(a_norm).all()) or bool((a_norm.abs() > 5.0).any())
+        if args.use_state:
+            st = batch_data[4].float()
+            bad = bad or (not torch.isfinite(st).all())
+        flag = torch.tensor([1.0 if bad else 0.0], device=device)
+        if world_size > 1:
+            dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+        return flag.item() > 0
+
     # ── Training loop ────────────────────────────────────────────────── #
     os.makedirs(args.finetune_output, exist_ok=True)
     nan_skip_count = 0
+    bad_batch_count = 0
 
     for ep in range(start_epoch, total_epochs):
         if multi_task:
@@ -860,6 +1169,11 @@ def finetune_pi0fast(args):
 
         for batch_data in step_bar:
             optimizer.zero_grad()
+            if batch_is_bad(batch_data):
+                bad_batch_count += 1
+                log(f"[finetune] WARNING: non-finite/out-of-range action or state in "
+                    f"batch (total bad batches skipped={bad_batch_count})")
+                continue
             loss, loss_dict, B = compute_batch_loss(batch_data)
 
             if torch.isnan(loss) or torch.isinf(loss):
@@ -902,6 +1216,8 @@ def finetune_pi0fast(args):
             val_count    = torch.zeros(1, device=device)
             with torch.no_grad():
                 for batch_data in val_loader:
+                    if batch_is_bad(batch_data):
+                        continue
                     v_loss, _, v_B = compute_batch_loss(batch_data)
                     if not (torch.isnan(v_loss) or torch.isinf(v_loss)):
                         val_loss_sum += v_loss.item() * v_B
@@ -916,7 +1232,7 @@ def finetune_pi0fast(args):
 
         log(f"[finetune] Epoch {ep+1}/{total_epochs}  "
             f"loss={avg_loss:.4f}{val_loss_str}  lr={scheduler.get_last_lr()[0]:.2e}  "
-            f"nan_skipped={nan_skip_count}")
+            f"nan_skipped={nan_skip_count}  bad_batches={bad_batch_count}")
 
         # ── Checkpoint: save LoRA weights only (rank 0) ──────────────── #
         if world_size > 1:
@@ -945,11 +1261,12 @@ def finetune_pi0fast(args):
             )
             # Persist the normalisation stats WITH the checkpoint (inference reads
             # them from here to denormalise — must match what tokenisation used).
-            save_norm_stats(ckpt_dir, action_low, action_high)
-            if ep > start_epoch:
-                prev = os.path.join(args.finetune_output, f"checkpoint_epoch{ep}")
-                if os.path.isdir(prev):
-                    shutil.rmtree(prev)
+            save_norm_stats(ckpt_dir, action_low, action_high,
+                            state_low=state_low, state_high=state_high)
+            # Every epoch's checkpoint is kept (not rotated out) so a run that
+            # overfits partway through can fall back to an earlier, better
+            # epoch via the val_loss curve rather than only having whatever
+            # epoch the job happened to stop at.
 
         if world_size > 1:
             dist.barrier()
@@ -972,7 +1289,8 @@ def finetune_pi0fast(args):
             torch.save(lora_sd, os.path.join(args.finetune_output, "lora_weights.pt"))
             log(f"\n[finetune] Done. LoRA weights → {args.finetune_output}/lora_weights.pt")
             log(f"[finetune] Load: replace lm_head with LoRALinear, then load lora_weights.pt")
-        save_norm_stats(args.finetune_output, action_low, action_high)
+        save_norm_stats(args.finetune_output, action_low, action_high,
+                        state_low=state_low, state_high=state_high)
         log(f"[finetune] Normalisation stats → {args.finetune_output}/norm_stats.json")
 
     if world_size > 1:
@@ -1016,6 +1334,13 @@ def parse_args():
                    help="Sample every Nth frame per episode")
     p.add_argument("--episodes_per_task", type=int, default=25,
                    help="Episodes to sample per task per epoch (lazy resampling)")
+    p.add_argument("--demo_files", nargs="+", default=["demos.hdf5"],
+                   help="Expert-demo filenames under data/<task>/, pooled together "
+                        "into one combined set of episodes per task BEFORE the "
+                        "train/val split (e.g. demos_v1.hdf5 demos_v2.hdf5 for two "
+                        "separate collection rounds) — val_split is applied once "
+                        "across the union, not separately per file. Multi-task "
+                        "(--tasks) mode only.")
     p.add_argument("--val_split", type=float, default=0.0,
                    help="Fraction of episodes per task held out for validation "
                         "(episode-level split — whole episodes, not frames, so "
@@ -1023,6 +1348,38 @@ def parse_args():
                         "Multi-task (--tasks) mode only. 0 = no split (default). "
                         "When set, reports val_loss each epoch from a forward-only "
                         "pass over the fixed held-out episodes.")
+    p.add_argument("--dagger_episodes_per_task", type=int, default=0,
+                   help="If > 0, mix up to this many episodes per epoch from "
+                        "data/<task>/dagger.hdf5 (or --dagger_files) into training, "
+                        "aggregated with demos.hdf5 rather than replacing it — "
+                        "training on DAgger data alone hurts (it's failure-states "
+                        "only). Never held out for validation. 0 = off (default). "
+                        "Multi-task (--tasks) mode only.")
+    p.add_argument("--dagger_files", nargs="+", default=["dagger.hdf5"],
+                   help="DAgger filenames under data/<task>/, one pool each (its "
+                        "own per-epoch cap), so successive collection rounds "
+                        "accumulate (e.g. dagger.hdf5 dagger_round1.hdf5).")
+    p.add_argument("--non_transition_prob", type=float, default=0.0,
+                   help="If in (0,1), keep ALL chunk-start positions within "
+                        "--transition_lookahead steps of a gripper flip, and keep "
+                        "other start positions with this probability — rebalances "
+                        "the small fraction of chunks that begin near a grasp "
+                        "event. Checked on the short lookahead window right after "
+                        "each candidate start, not across the whole chunk_size "
+                        "span, so a transition buried deep in an otherwise-"
+                        "irrelevant chunk doesn't count. 0 = off (default). "
+                        "Multi-task (--tasks) mode only.")
+    p.add_argument("--gripper_dim", type=int, default=6,
+                   help="Action dimension holding the gripper (6 for 7-DoF Franka, "
+                        "5 for the 6-DoF SO-101) used by --non_transition_prob.")
+    p.add_argument("--gripper_delta", type=float, default=0.5,
+                   help="A chunk-start counts as transition-adjacent when the gripper "
+                        "action's range (max-min) over the next --transition_lookahead "
+                        "steps exceeds this (same units as the action: 0.5 for the "
+                        "binary Franka gripper, ~10 degrees for the SO-101).")
+    p.add_argument("--transition_lookahead", type=int, default=16,
+                   help="Steps after a chunk-start position to scan for a gripper "
+                        "flip (action dim 6) when --non_transition_prob is set.")
 
     # Training
     p.add_argument("--chunk_size",  type=int,   default=10,
@@ -1031,7 +1388,19 @@ def parse_args():
     p.add_argument("--batch_size",  type=int,   default=1)
     p.add_argument("--lr",          type=float, default=2.5e-5)
     p.add_argument("--state_dim",   type=int,   default=6,
-                   help="Robot state dim for language prompt (zeros used)")
+                   help="Robot state dim for language prompt (constant mid-bin used "
+                        "unless --use_state)")
+    p.add_argument("--use_state", action="store_true",
+                   help="Feed the per-frame /episode_N/observations_state (T, state_dim) "
+                        "into the prompt as 256-bin discretised, min/max-normalised "
+                        "joint values (\"State: 12 200 ...;\"), instead of a constant. "
+                        "Episodes lacking observations_state are skipped. Stats are saved "
+                        "in norm_stats.json; inference MUST feed the same state. "
+                        "Multi-task (--tasks) mode only.")
+    p.add_argument("--norm_stats_from", type=str, default=None,
+                   help="Path to a norm_stats.json to reuse instead of recomputing "
+                        "action/state min/max from the training data (keeps a resumed "
+                        "base's normalisation unchanged when new data widens the range).")
     p.add_argument("--instruction", type=str,
                    default="pick up the blue cube and place it on the tray")
 
