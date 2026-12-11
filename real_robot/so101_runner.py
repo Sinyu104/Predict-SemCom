@@ -20,7 +20,10 @@ imports no ROS and binds a plain TCP socket.
 Differences from vla_runner.py that are deliberate, not oversights
 ------------------------------------------------------------------
 * No scene: episodes are reset by a human, success is judged by a human.
-  There is no scripted oracle, so no --compare_scripted / --dagger.
+  There is no scripted oracle, so no --compare_scripted / scripted --dagger.
+  The human is the expert instead: --leader_port COM5 enables HG-DAgger takeovers
+  with the leader arm (T during an episode; see HumanTakeover), recorded as a
+  LeRobot dataset with the same features as the v1-v3 demos.
 * Action space is SO-101's 6 DoF (5 joints + gripper) in lerobot's native
   units: degrees for the joints, 0-100 for the gripper.  It is NOT Franka's
   7-vector and NOT normalised to [-1, 1].  Nothing here zeroes dims 3:6.
@@ -49,6 +52,10 @@ Usage
     python real_robot/so101_runner.py \
         --server_host 192.168.1.50 --server_port 5555 \
         --task pick_blue_cube --episodes 5
+
+HG-DAgger (human takeover with the leader arm, recorded for fine-tuning):
+
+    python real_robot/so101_runner.py ... --leader_port COM5 --dagger_dataset dagger_blue_r1
 """
 
 import argparse
@@ -279,15 +286,25 @@ def to_action_dict(vec: np.ndarray) -> dict[str, float]:
 
 class FinishKey:
     """
-    Background listener for the RIGHT ARROW key, meaning "the task is finished".
+    Background console-key listener while an episode runs.
 
-    Polls the console (never blocks, so input() prompts keep working afterwards) while an
-    episode runs.  On Windows an arrow key arrives as two characters: a prefix (chr 0 or
-    chr 224) and then 'M' for right.
+        RIGHT ARROW  -> `pressed`  the task is finished, end the episode
+        S            -> `skip` (+ `pressed`)  end the episode now WITHOUT judging it: it is
+                        left out of the success rate (e.g. DAgger collection, once the
+                        rest of the episode is obvious and only costs time)
+        T or SPACE   -> `toggle`   HG-DAgger: take over with the leader arm / hand back
+        X            -> `discard`  HG-DAgger: hand back and throw the takeover away
+
+    Polls the console (never blocks, so input() prompts keep working afterwards).  On
+    Windows an arrow key arrives as two characters: a prefix (chr 0 or chr 224) and then
+    'M' for right.  The --show window forwards the same keys (see Preview.show).
     """
 
     def __init__(self):
         self.pressed = threading.Event()
+        self.skip = threading.Event()
+        self.toggle = threading.Event()
+        self.discard = threading.Event()
         self._stop = threading.Event()
         self._thread = None
 
@@ -297,6 +314,9 @@ class FinishKey:
 
     def start(self):
         self.pressed.clear()
+        self.skip.clear()
+        self.toggle.clear()
+        self.discard.clear()
         self._stop.clear()
         if not self.available:
             return
@@ -309,11 +329,21 @@ class FinishKey:
         while not self._stop.is_set():
             if msvcrt.kbhit():
                 ch = msvcrt.getwch()
-                if ch in (chr(0), chr(224)) and msvcrt.getwch() == "M":
-                    self.pressed.set()
-                    return
+                if ch in (chr(0), chr(224)):
+                    if msvcrt.getwch() == "M":
+                        self.pressed.set()
+                elif ch in ("t", "T", " "):
+                    self.toggle.set()
+                elif ch in ("x", "X"):
+                    self.discard.set()
+                elif ch in ("s", "S"):
+                    self.skip_episode()
             else:
                 time.sleep(0.02)
+
+    def skip_episode(self):
+        self.skip.set()
+        self.pressed.set()      # every loop already ends on `pressed`; `skip` changes the verdict
 
     def stop(self):
         self._stop.set()
@@ -420,8 +450,8 @@ class Preview:
     written on a fixed 30 fps clock and the last image is repeated to fill gaps, so
     the ~1.8 s server waits appear as pauses, as they did on the arm.
 
-    The RIGHT ARROW also works while the window has focus (the console listener
-    only sees keys when the console is focused).
+    The RIGHT ARROW, S (skip) and the takeover keys T / SPACE / X also work while the window
+    has focus (the console listener only sees keys when the console is focused).
     """
     RIGHT_ARROW = 2555904          # cv2.waitKeyEx code on Windows
 
@@ -433,6 +463,7 @@ class Preview:
         self.scale = scale
         self.fps = record_fps
         self.tag = tag
+        self.status_fn = None      # -> str drawn as a third line (run score: success / DAgger)
         self.name = "SO-101: wrist (jpeg_b64) | top (jpeg_b64_wrist)"
         self.writer = None
         self.last_img = None
@@ -505,18 +536,41 @@ class Preview:
                      for v in views]
             img = cv2.cvtColor(np.concatenate(views, axis=1), cv2.COLOR_RGB2BGR)
             if self.scale != 1.0:
-                img = cv2.resize(img, None, fx=self.scale, fy=self.scale)
-            cv2.putText(img, text, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4, cv2.LINE_AA)
-            cv2.putText(img, text, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 1, cv2.LINE_AA)
-            if sub:
-                cv2.putText(img, sub, (8, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 4, cv2.LINE_AA)
-                cv2.putText(img, sub, (8, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
+                interp = cv2.INTER_AREA if self.scale < 1.0 else cv2.INTER_LINEAR   # AREA: sharp downscale
+                img = cv2.resize(img, None, fx=self.scale, fy=self.scale, interpolation=interp)
+            # Overlay text, drawn AFTER the resize so it stays crisp at any --show_scale.  A dark
+            # semi-transparent band behind the lines keeps them readable on any background
+            # (instead of a thick black outline, which smudged at this font size).
+            status = self.status_fn() if self.status_fn else ""
+            lines = [(t, s, c) for t, s, c in ((text, 0.6, (0, 255, 0)),          # BGR colours
+                                               (sub, 0.5, (0, 255, 255)),
+                                               (status, 0.5, (0, 165, 255))) if t]
+            font = cv2.FONT_HERSHEY_SIMPLEX
+            if lines:
+                pad, gap = 6, 8
+                sizes = [cv2.getTextSize(t, font, s, 1)[0] for t, s, _ in lines]
+                band_w = min(img.shape[1], max(w for w, _ in sizes) + 2 * pad)
+                band_h = min(img.shape[0], sum(h for _, h in sizes) + gap * (len(lines) - 1) + 2 * pad + 4)
+                roi = img[:band_h, :band_w]
+                roi[:] = (roi * 0.4).astype(np.uint8)                              # 60 % darken
+                y = pad
+                for (t, s, c), (_, h) in zip(lines, sizes):
+                    y += h
+                    cv2.putText(img, t, (pad, y), font, s, c, 1, cv2.LINE_AA)
+                    y += gap
             self._record(img)
             if self.show_window:
                 cv2.imshow(self.name, img)
                 key = cv2.waitKeyEx(1)
-                if finish is not None and key == self.RIGHT_ARROW:
-                    finish.pressed.set()
+                if finish is not None:
+                    if key == self.RIGHT_ARROW:
+                        finish.pressed.set()
+                    elif key in (ord("t"), ord("T"), ord(" ")):
+                        finish.toggle.set()
+                    elif key in (ord("x"), ord("X")):
+                        finish.discard.set()
+                    elif key in (ord("s"), ord("S")):
+                        finish.skip_episode()
         except Exception as e:                 # a display problem must never stop the arm loop
             print(f"[SO101Runner] preview/recording disabled: {e}")
             self.enabled = False
@@ -652,6 +706,263 @@ def reposition_arm(robot: SO101Follower, next_episode: int, p_gains: list[str]) 
     print("[SO101Runner] Torque re-enabled at the current pose.")
 
 
+# ========================================================================== #
+#  HG-DAgger: human takeover with the leader arm                              #
+# ========================================================================== #
+
+class HumanTakeover:
+    """
+    HG-DAgger with the SO-101 leader arm (--leader_port).
+
+    While the policy runs, T (or SPACE) starts a takeover:
+
+      1. The follower holds the target it was given last.
+      2. Leader torque ON at the leader's present pose (no jump), then the leader is driven
+         smoothly to the FOLLOWER's present pose, so leader and follower agree before the
+         human touches anything (no jump at the hand-over either).
+      3. "Hold the leader, press T": the leader keeps holding until the human has it.
+      4. T -> leader torque OFF, the follower tracks the leader (the first --takeover_blend
+         steps slide from the follower's held target to the leader, absorbing the small
+         offset left by gravity on the leader).
+      5. Every 30 Hz tick is recorded exactly like lerobot-record recorded v1-v3:
+         observation.state = follower joints, action = LEADER joints (not the follower's
+         reached pose), observation.images.wrist / .top = camera 0 / 1.
+      6. T again -> hand back: the leader holds where it is (torque on, you can let go),
+         the takeover is saved as one episode of the DAgger dataset and the policy resumes
+         from the current state.  X = hand back and discard the takeover.
+
+    The DAgger dataset has the same features as the v1-v3 recordings, so it can be merged
+    with them for fine-tuning.  Which run/episode/step each saved episode came from is in
+    requests.jsonl (lines with "event": "takeover").  Each takeover's two videos are encoded
+    when it is saved, at the hand-back (a few seconds; the follower holds meanwhile).
+    """
+
+    def __init__(self, args, instruction: str, runlog: "RunLog"):
+        from lerobot.teleoperators.so_leader import SO101Leader, SO101LeaderConfig
+        self.args = args
+        self.instruction = instruction
+        self.runlog = runlog
+        self.n_takeovers = 0
+        self.n_saved = 0
+        self.held = False          # leader torque on (holding a pose)
+
+        self.leader = SO101Leader(SO101LeaderConfig(port=args.leader_port, id=args.leader_id))
+        self.leader.connect(calibrate=False)          # configure() leaves leader torque OFF
+        # RAM torque cap for the leader while it moves itself / holds: enough to carry its
+        # own weight, gentle on a hand in the way.  Lost at power-off (EEPROM untouched).
+        for m in MOTOR_ORDER:
+            self.leader.bus.write("Torque_Limit", m, args.leader_torque_limit, normalize=False)
+        print(f"[Takeover] Leader arm on {args.leader_port} (id {args.leader_id}), torque off, "
+              f"Torque_Limit={args.leader_torque_limit}.")
+
+        self.ds = None
+        if args.dagger_dataset.lower() != "none":
+            self.ds = self._open_dataset()
+
+    # -- dataset ---------------------------------------------------------------- #
+
+    def _open_dataset(self):
+        from pathlib import Path
+        from lerobot.datasets.lerobot_dataset import LeRobotDataset
+        args = self.args
+        name = args.dagger_dataset or f"dagger_{args.task}_{time.strftime('%Y%m%d_%H%M%S')}"
+        root = Path(os.path.expanduser(args.dagger_root)) / name
+        names = [f"{m}.pos" for m in MOTOR_ORDER]
+        cam = {"dtype": "video", "shape": (args.height, args.width, 3),
+               "names": ["height", "width", "channels"], "info": {"is_depth_map": False}}
+        features = {
+            "action": {"dtype": "float32", "shape": (ACTION_DIM,), "names": names},
+            "observation.state": {"dtype": "float32", "shape": (ACTION_DIM,), "names": names},
+            "observation.images.wrist": dict(cam),     # camera 0 == training wrist
+            "observation.images.top": dict(cam),       # camera 1 == training top
+        }
+        # Videos are encoded at each save (batch_encoding_size=1).  Deferring them to the end
+        # of the run trips a lerobot bug (batch encoding reads meta.episodes before the
+        # buffered episode metadata is flushed).
+        kw = dict(batch_encoding_size=1, image_writer_threads=8)
+        if (root / "meta" / "info.json").exists():
+            ds = LeRobotDataset.resume(f"local/{name}", root=root, **kw)
+            print(f"[Takeover] Appending to DAgger dataset {root} "
+                  f"({ds.meta.total_episodes} episodes already)")
+        else:
+            ds = LeRobotDataset.create(f"local/{name}", fps=args.fps, features=features, root=root,
+                                       robot_type="so_follower", use_videos=True, **kw)
+            print(f"[Takeover] Recording takeovers to new DAgger dataset {root}")
+        self.root = root
+        return ds
+
+    # -- leader motion ------------------------------------------------------------ #
+
+    def hold_leader(self) -> None:
+        """Leader torque on at its present pose: it stays put when the human lets go."""
+        bus = self.leader.bus
+        bus.sync_write("Goal_Position", bus.sync_read("Present_Position"))
+        bus.enable_torque()
+        self.held = True
+
+    def release_leader(self) -> None:
+        self.leader.bus.disable_torque()
+        self.held = False
+
+    def drive_leader_to(self, target: dict[str, float], robot, preview, finish, label: str) -> None:
+        """Smoothly move the leader (torque on) from where it is to `target` (follower pose)."""
+        args = self.args
+        bus = self.leader.bus
+        if not self.held:
+            self.hold_leader()                        # torque on WITHOUT a jump
+        start = bus.sync_read("Present_Position")
+        dist = max(abs(target[m] - start[m]) for m in MOTOR_ORDER)
+        dur = max(0.5, dist / args.leader_sync_speed)
+        n = max(1, int(dur * 50))
+        print(f"[Takeover] Moving the leader to the follower pose ({dist:.0f} deg max, {dur:.1f} s) "
+              f"-- keep hands clear of the leader.")
+        t0 = time.perf_counter()
+        for i in range(1, n + 1):
+            s = i / n
+            s = s * s * (3 - 2 * s)                   # smoothstep: no velocity jump at either end
+            bus.sync_write("Goal_Position",
+                           {m: start[m] + s * (target[m] - start[m]) for m in MOTOR_ORDER})
+            preview.show_live(robot, args, f"{label}: moving the leader to the follower pose", finish)
+            dt = t0 + i * dur / n - time.perf_counter()
+            if dt > 0:
+                time.sleep(dt)
+        t_end = time.perf_counter() + 1.5            # settle
+        while True:
+            now = bus.sync_read("Present_Position")
+            err = {m: now[m] - target[m] for m in MOTOR_ORDER}
+            if max(abs(e) for e in err.values()) < 2.0 or time.perf_counter() > t_end:
+                break
+            time.sleep(0.05)
+        print("[Takeover] Leader - follower after sync: "
+              + "  ".join(f"{m}={e:+.1f}" for m, e in err.items()))
+
+    # -- one takeover ------------------------------------------------------------- #
+
+    def run(self, robot, ep_idx: int, step: int, finish: "FinishKey", preview: "Preview",
+            last_cmd) -> dict | None:
+        """Returns {"frames", "saved", "last_cmd"}, or None if cancelled before control."""
+        args = self.args
+        self.n_takeovers += 1
+        label = f"ep {ep_idx} TAKEOVER {self.n_takeovers}"
+        follower = robot.bus.sync_read("Present_Position")
+        print(f"\n[Takeover] #{self.n_takeovers} at step {step}. Follower holds its pose.")
+        self.drive_leader_to(follower, robot, preview, finish, label)
+
+        finish.toggle.clear()
+        finish.discard.clear()
+        print("[Takeover] Leader matches the follower. HOLD the leader handle, then press T to "
+              "take control (X = cancel, the policy continues).")
+        while not finish.toggle.is_set():
+            if finish.discard.is_set() or finish.pressed.is_set():
+                finish.discard.clear()
+                print("[Takeover] Cancelled before taking control; the leader keeps holding.")
+                return None
+            preview.show_live(robot, args, f"{label}: HOLD the leader, press T to take control",
+                              finish, sub="X = cancel")
+            time.sleep(0.03)
+        finish.toggle.clear()
+
+        self.release_leader()
+        print("[Takeover] You have control.  T = hand back to the policy (save),  "
+              "X = hand back (discard),  RIGHT ARROW = task finished (save),  "
+              "S = skip the rest of the episode (save).")
+        period = 1.0 / args.fps
+        start_cmd = np.asarray(last_cmd if last_cmd is not None
+                               else [follower[m] for m in MOTOR_ORDER], dtype=np.float32)
+        nb = args.takeover_blend
+        frames = 0
+        discard = False
+        t0 = time.perf_counter()
+        try:
+            while not (finish.toggle.is_set() or finish.discard.is_set() or finish.pressed.is_set()):
+                t_tick = time.perf_counter()
+                obs = robot.get_observation()           # same order as lerobot-record:
+                lead = self.leader.get_action()         # observation, then teleop action, then send
+                a = np.array([lead[f"{m}.pos"] for m in MOTOR_ORDER], dtype=np.float32)
+                cmd = a
+                if frames < nb:
+                    alpha = (frames + 1) / (nb + 1)
+                    cmd = (1.0 - alpha) * start_cmd + alpha * a
+                sent = robot.send_action(to_action_dict(cmd))
+                last_cmd = np.array([sent[f"{m}.pos"] for m in MOTOR_ORDER], dtype=np.float32)
+                if self.ds is not None:
+                    self.ds.add_frame({
+                        "observation.state": np.asarray(read_state(obs), dtype=np.float32),
+                        "action": a,                    # the human's command, as in v1-v3
+                        "observation.images.wrist": obs["main"],
+                        "observation.images.top": obs["aux"],
+                        "task": self.instruction,
+                    })
+                frames += 1
+                preview.show(obs["main"], obs["aux"],
+                             f"{label}: HUMAN  {frames / args.fps:5.1f} s"
+                             + ("  (recording)" if self.ds is not None else ""),
+                             finish, sub="T = hand back (save)   X = discard   RIGHT = task done   S = skip ep")
+                dt = time.perf_counter() - t_tick
+                if dt < period:
+                    time.sleep(period - dt)
+            discard = finish.discard.is_set()
+        except KeyboardInterrupt:
+            discard = True
+            raise
+        finally:
+            finish.toggle.clear()
+            finish.discard.clear()
+            try:
+                self.hold_leader()
+            except RuntimeError as e:
+                print(f"[Takeover] WARNING: could not re-hold the leader: {str(e).splitlines()[0][:200]}")
+            saved = self._finish_segment(ep_idx, step, frames, discard, time.perf_counter() - t0)
+        print("[Takeover] Leader holds its pose (you can let go). Policy resumes.")
+        return {"frames": frames, "saved": saved, "last_cmd": last_cmd}
+
+    def _finish_segment(self, ep_idx, step, frames, discard, elapsed) -> bool:
+        keep = (self.ds is not None and not discard and frames >= self.args.dagger_min_frames)
+        ds_ep = None
+        if self.ds is not None and self.ds.has_pending_frames():
+            if keep:
+                ds_ep = self.ds.meta.total_episodes
+                print(f"[Takeover] Saving {frames} frames (encoding 2 videos) ...")
+                # In-process encoding: a process pool would re-import this script on Windows.
+                self.ds.save_episode(parallel_encoding=False)
+                self.n_saved += 1
+            else:
+                self.ds.clear_episode_buffer()
+        why = ("saved as DAgger episode %d" % ds_ep if keep else
+               "not recorded" if self.ds is None else
+               "discarded (X)" if discard else
+               f"discarded (< {self.args.dagger_min_frames} frames)")
+        print(f"[Takeover] {frames} frames ({elapsed:.1f} s) -> {why}")
+        self.runlog.request({"event": "takeover", "episode": ep_idx, "step": step,
+                             "takeover": self.n_takeovers, "frames": frames,
+                             "seconds": round(elapsed, 2), "saved": keep,
+                             "dagger_episode": ds_ep,
+                             "dagger_dataset": str(self.root) if self.ds is not None else None})
+        return keep
+
+    # -- shutdown ----------------------------------------------------------------- #
+
+    def close(self) -> None:
+        if self.ds is not None:
+            try:
+                self.ds.finalize()
+                if self.n_saved:
+                    print(f"[Takeover] DAgger dataset: {self.root} "
+                          f"({self.ds.meta.total_episodes} episodes in total)")
+            except Exception as e:
+                print(f"[Takeover] WARNING: finalizing the DAgger dataset failed: {e}")
+        if self.held:
+            try:
+                input("[Takeover] SUPPORT THE LEADER ARM: its torque is about to be released. "
+                      "Press ENTER ...")
+            except (EOFError, KeyboardInterrupt):
+                pass
+        try:
+            self.leader.disconnect()
+        except Exception as e:
+            print(f"[Takeover] WARNING: leader disconnect: {e}")
+
+
 def read_state(obs: dict) -> list[float]:
     """Raw joint positions (degrees; gripper 0-100) in MOTOR_ORDER from one observation."""
     return [float(obs[f"{name}.pos"]) for name in MOTOR_ORDER]
@@ -675,7 +986,8 @@ def load_instruction(task: str, data_dir: str, override: str | None) -> str:
 # ========================================================================== #
 
 def run_episode(robot: SO101Follower, client: PolicyTCPClient, instruction: str,
-                args, ep_idx: int, preview: "Preview", runlog: "RunLog") -> dict:
+                args, ep_idx: int, preview: "Preview", runlog: "RunLog",
+                takeover: "HumanTakeover | None" = None) -> dict:
     client.new_episode()
     period = 1.0 / args.max_hz if args.max_hz > 0 else 0.0
 
@@ -685,6 +997,7 @@ def run_episode(robot: SO101Follower, client: PolicyTCPClient, instruction: str,
     last_cmd = None   # last target actually sent; the arm is holding it while we wait for the server
     ep_jpeg_bits = ep_msg_bits = 0
     ep_server_bits = None
+    n_takeovers = human_frames = n_saved = 0
 
     def bits_text() -> str:
         def kb(b):
@@ -702,10 +1015,31 @@ def run_episode(robot: SO101Follower, client: PolicyTCPClient, instruction: str,
     finish.start()
     if finish.available:
         print("[SO101Runner] Press the RIGHT ARROW key when the task is finished "
-              "to end this episode.")
+              "to end this episode, S to skip it (not counted)."
+              + ("  T (or SPACE) = take over with the leader arm." if takeover else ""))
+
+    def check_takeover() -> bool:
+        """Handle a pending T press. True if a takeover actually ran."""
+        nonlocal last_cmd, n_takeovers, human_frames, n_saved
+        if not finish.toggle.is_set():
+            return False
+        finish.toggle.clear()
+        if takeover is None:
+            print("[SO101Runner] T ignored: start the runner with --leader_port COM5 for takeovers.")
+            return False
+        res = takeover.run(robot, ep_idx, step, finish, preview, last_cmd)
+        if res is None:
+            return False
+        n_takeovers += 1
+        human_frames += res["frames"]
+        n_saved += int(res["saved"])
+        last_cmd = res["last_cmd"]
+        return True
 
     try:
         while step < args.max_steps and not finish.pressed.is_set():
+            if check_takeover():
+                continue                 # fresh observation and chunk from where the human left it
             obs = robot.get_observation()
             cam_main = obs["main"]
             cam_aux = None if args.single_camera else obs["aux"]
@@ -766,8 +1100,8 @@ def run_episode(robot: SO101Follower, client: PolicyTCPClient, instruction: str,
             runlog.request(req_rec)
 
             for k in range(n_exec):
-                if step >= args.max_steps or finish.pressed.is_set():
-                    break
+                if step >= args.max_steps or finish.pressed.is_set() or finish.toggle.is_set():
+                    break                # a T press drops the rest of the chunk
                 t_tick = time.perf_counter()
                 last_cmd = cmds[k]
                 if not args.dry_run:
@@ -801,9 +1135,12 @@ def run_episode(robot: SO101Follower, client: PolicyTCPClient, instruction: str,
         if not args.dry_run:
             relax_gripper(robot)
 
-    finished = finish.pressed.is_set()
+    skipped = finish.skip.is_set()
+    finished = finish.pressed.is_set() and not skipped
     if finished:
         print(f"[SO101Runner] RIGHT ARROW: task marked finished at step {step}.")
+    elif skipped:
+        print(f"[SO101Runner] S: episode skipped at step {step} (left out of the success rate).")
 
     elapsed = time.perf_counter() - t_start
     hz = step / elapsed if elapsed > 0 else 0.0
@@ -812,11 +1149,15 @@ def run_episode(robot: SO101Follower, client: PolicyTCPClient, instruction: str,
           f"({hz:.1f} Hz)  mean round-trip {mean_lat:.0f} ms  "
           f"({len(lat_ms)} requests)")
     nreq = max(len(lat_ms), 1)
+    if n_takeovers:
+        print(f"[SO101Runner] takeovers: {n_takeovers}, {human_frames / args.fps:.1f} s by the human, "
+              f"{n_saved} saved to the DAgger dataset")
     print(f"[SO101Runner] uplink: {ep_msg_bits / 1e6:.2f} Mb total, "
           f"{ep_msg_bits / nreq / 1e3:.1f} kb/request (JPEG {ep_jpeg_bits / nreq / 1e3:.1f} kb/request)"
           + (f", channel {ep_server_bits / nreq / 1e3:.1f} kb/request" if ep_server_bits is not None else ""))
     return {"steps": step, "hz": hz, "mean_latency_ms": mean_lat,
-            "requests": len(lat_ms), "finished": finished,
+            "requests": len(lat_ms), "finished": finished, "skipped": skipped,
+            "takeovers": n_takeovers, "human_frames": human_frames, "dagger_saved": n_saved,
             "kb_per_req": ep_msg_bits / nreq / 1e3, "jpeg_kb_per_req": ep_jpeg_bits / nreq / 1e3,
             "chan_kb_per_req": (ep_server_bits / nreq / 1e3) if ep_server_bits is not None else None}
 
@@ -838,6 +1179,10 @@ def main():
           f"{f'{args.blend_steps} steps' if args.blend_steps > 0 else 'off (baseline)'}")
     if args.dry_run:
         print("[SO101Runner] DRY RUN: actions are logged, never sent to the arm.")
+        if args.leader_port:
+            raise SystemExit("--leader_port (takeovers) cannot be combined with --dry_run")
+    if args.leader_port and args.single_camera:
+        raise SystemExit("--leader_port records both cameras; drop --single_camera")
     if args.single_camera:
         print("[SO101Runner] WARNING: --single_camera set. The policy was "
               "fine-tuned on two views; its output will be unreliable.")
@@ -856,8 +1201,29 @@ def main():
 
     preview = Preview(args.show, args.show_scale, record_dir=args.record,
                       tag=f"p{args.server_port}")
+    takeover = None
     results = []
     try:
+        if args.leader_port:
+            takeover = HumanTakeover(args, instruction, runlog)
+
+        def run_status() -> str:
+            """Score of the episodes finished so far in this run (the current one not yet counted)."""
+            judged = [r for r in results if not r["skipped"]]       # skipped: no verdict
+            n, n_skip = len(judged), len(results) - len(judged)
+            n_ok = sum(r["finished"] for r in judged)
+            t = f"success {n_ok}/{n}" + (f" ({100 * n_ok / n:.0f}%)" if n else "")
+            if n_skip:
+                t += f"  skipped {n_skip}"
+            if takeover is not None:
+                n_auto = sum(r["finished"] and not r["takeovers"] for r in judged)
+                t += f"   no-takeover {n_auto}/{n}"
+                if takeover.ds is not None:
+                    t += f"   DAgger eps {takeover.n_saved} ({takeover.ds.meta.total_episodes} total)"
+                else:
+                    t += f"   takeovers {takeover.n_takeovers} (not recorded)"
+            return t
+        preview.status_fn = run_status
         for ep in range(1, args.episodes + 1):
             if ep > 1 and not args.keep_torque:
                 reposition_arm(robot, ep, args.p_gain)   # release torque -> move arm/scene -> re-hold
@@ -866,18 +1232,22 @@ def main():
                       f"then press ENTER (Ctrl-C to quit) ...")
             preview.start_episode(ep)
             try:
-                results.append(run_episode(robot, client, instruction, args, ep, preview, runlog))
+                results.append(run_episode(robot, client, instruction, args, ep, preview, runlog,
+                                           takeover))
             finally:
                 preview.end_episode()
             if len(results) == ep:
                 runlog.episode({"episode": ep, **{k: (round(v, 3) if isinstance(v, float) else v)
                                                   for k, v in results[-1].items()},
                                 "video": preview.path or ""})
+                print(f"[SO101Runner] Run so far: {run_status()}")
     except KeyboardInterrupt:
         print("\n[SO101Runner] Stopped by user.")
     finally:
         preview.close()
         client.close()
+        if takeover is not None:
+            takeover.close()
         try:
             robot.disconnect()
             print("[SO101Runner] Robot disconnected (torque released).")
@@ -889,13 +1259,20 @@ def main():
     if results:
         print("\n" + "=" * 62)
         print(f"{'episode':>8}{'steps':>8}{'reqs':>8}{'Hz':>8}{'latency ms':>14}"
-              f"{'kb/req':>9}{'jpeg kb':>9}{'finished':>10}")
+              f"{'kb/req':>9}{'jpeg kb':>9}{'takeovers':>11}{'finished':>10}")
         for i, r in enumerate(results, 1):
             print(f"{i:>8}{r['steps']:>8}{r['requests']:>8}"
                   f"{r['hz']:>8.1f}{r['mean_latency_ms']:>14.0f}"
-                  f"{r['kb_per_req']:>9.1f}{r['jpeg_kb_per_req']:>9.1f}{'yes' if r['finished'] else 'no':>10}")
-        n_fin = sum(r["finished"] for r in results)
-        print(f"Marked finished with the right arrow: {n_fin}/{len(results)}")
+                  f"{r['kb_per_req']:>9.1f}{r['jpeg_kb_per_req']:>9.1f}{r['takeovers']:>11}"
+                  f"{'yes' if r['finished'] else 'skip' if r['skipped'] else 'no':>10}")
+        judged = [r for r in results if not r["skipped"]]
+        n_fin = sum(r["finished"] for r in judged)
+        print(f"Marked finished with the right arrow: {n_fin}/{len(judged)}"
+              + (f"  ({len(results) - len(judged)} skipped with S, not counted)"
+                 if len(judged) < len(results) else ""))
+        if takeover is not None:
+            n_auto = sum(r["finished"] and not r["takeovers"] for r in judged)
+            print(f"Finished WITHOUT any takeover (policy alone): {n_auto}/{len(judged)}")
     if runlog.enabled:
         print(f"[SO101Runner] Log: {runlog.dir}")
     runlog.close()
@@ -973,7 +1350,7 @@ def parse_args():
     p.add_argument("--verbose", action="store_true")
     p.add_argument("--show", action="store_true",
                    help="Live window of the wrist and top camera frames (what the policy sees). "
-                        "RIGHT ARROW in that window also marks the task finished.")
+                        "RIGHT ARROW in that window also marks the task finished, S skips.")
     p.add_argument("--log_dir", type=str, default="outputs/so101_runs",
                    help="Save console.log, requests.jsonl (every chunk), episodes.csv and "
                         "args.json in a new folder per run here. '' disables.")
@@ -982,6 +1359,28 @@ def parse_args():
                         "e.g. outputs/so101_videos. Works with or without --show.")
     p.add_argument("--show_scale", type=float, default=0.6,
                    help="Size of the --show window relative to the camera resolution")
+
+    # HG-DAgger
+    p.add_argument("--leader_port", type=str, default=None,
+                   help="Serial port of the SO-101 LEADER arm (e.g. COM5). Enables HG-DAgger "
+                        "takeovers: T (or SPACE) during an episode hands control to the leader.")
+    p.add_argument("--leader_id", type=str, default="my_awesome_leader_arm",
+                   help="Leader calibration id -- the one used for recording v1-v3")
+    p.add_argument("--leader_torque_limit", type=int, default=500,
+                   help="Leader Torque_Limit (0-1000, RAM only) while it drives itself to the "
+                        "follower pose and holds")
+    p.add_argument("--leader_sync_speed", type=float, default=60.0,
+                   help="Speed (deg/s) at which the leader is driven to the follower pose")
+    p.add_argument("--takeover_blend", type=int, default=10,
+                   help="Steps over which the follower slides from its held target to the leader "
+                        "at the start of a takeover")
+    p.add_argument("--dagger_dataset", type=str, default="",
+                   help="LeRobot dataset name for the takeovers ('' = dagger_<task>_<time>; an "
+                        "existing name is appended to; 'none' = do not record)")
+    p.add_argument("--dagger_root", type=str, default="~/.cache/huggingface/lerobot/local",
+                   help="Folder that holds the DAgger dataset (same place as v1-v3)")
+    p.add_argument("--dagger_min_frames", type=int, default=15,
+                   help="Takeovers shorter than this (one policy chunk) are not saved")
 
     return p.parse_args()
 
