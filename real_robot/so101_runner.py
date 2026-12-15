@@ -140,6 +140,8 @@ class PolicyTCPClient:
         self.last_tx_symbols = None
         self.last_cbr = None
         self.last_uncoded = None
+        self.between_jpeg_bits = 0     # uplink of the in-between frames (--between_frames), accumulated
+        self.between_msg_bits = 0
         print(f"[SO101Runner] Connecting to policy server at {host}:{port} ...")
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.settimeout(timeout_s)
@@ -234,6 +236,24 @@ class PolicyTCPClient:
 
         horizon = reply.get("exec_horizon")
         return actions, (int(horizon) if horizon is not None else None), "ok"
+
+    def send_between(self, step: int, cam_main_rgb: np.ndarray, cam_aux_rgb: np.ndarray) -> str:
+        """In-between frame for semcom_server --code_history (--between_frames): the camera images at
+        `step` control steps after the server's history anchor (5 and 10 of each 15-step chunk).  The
+        server stores them and codes them with the next request's frame, so the world model's history
+        is the reconstructed real frames instead of its own predictions.  Returns the server's status.
+        Same keys as the server's other image inputs: "1" = wrist (jpeg_b64), "2" = top (jpeg_b64_wrist)."""
+        self._seq += 1
+        bits0 = self.last_jpeg_bits
+        req = {"seq": self._seq, "type": "between", "episode": self.episode, "step": int(step),
+               "images_b64": {"1": self._encode(cam_main_rgb), "2": self._encode(cam_aux_rgb)}}
+        self.between_jpeg_bits += self.last_jpeg_bits - bits0
+        self.last_jpeg_bits = bits0
+        payload = json.dumps(req).encode()
+        self.between_msg_bits += 8 * (len(payload) + 4)
+        self.sock.sendall(len(payload).to_bytes(4, "big") + payload)
+        reply = json.loads(self._recv_all(int.from_bytes(self._recv_all(4), "big")))
+        return str(reply.get("message", reply.get("status", "")))
 
     @staticmethod
     def _decode_imgs(d) -> dict | None:
@@ -1067,6 +1087,7 @@ def run_episode(robot: SO101Follower, client: PolicyTCPClient, instruction: str,
     # Joint readings of every executed step since the last request (sent as `pose`).  The world
     # model on semcom_server is driven by them; [] = the next request starts a new history there.
     pose_rows: list[list[float]] = []
+    anchor_step = 0                  # runner step of the server's history anchor (a request sent with 1 pose row)
     preview.demo = None
 
     def bits_text() -> str:
@@ -1123,6 +1144,8 @@ def run_episode(robot: SO101Follower, client: PolicyTCPClient, instruction: str,
                          sub=bits_text() if lat_ms else "")
 
             t_req = time.perf_counter()
+            if not pose_rows:
+                anchor_step = step       # 1 pose row: the server (re)starts its history at this frame
             actions, horizon, status = client.request_action(
                 cam_main, cam_aux, instruction, state, pose=pose_rows + [state])
             pose_rows = []
@@ -1186,7 +1209,19 @@ def run_episode(robot: SO101Follower, client: PolicyTCPClient, instruction: str,
                     break                # a T press drops the rest of the chunk
                 t_tick = time.perf_counter()
                 if k > 0:                # pose after step k-1 = observation of frame base+k, read before the next command
-                    pose_rows.append(read_joints(robot))
+                    if args.between_frames and k % 5 == 0 and cam_aux is not None:
+                        # frames 5 and 10 of the chunk for semcom_server --code_history; the joints come from the
+                        # same observation as the images
+                        bobs = robot.get_observation()
+                        pose_rows.append(read_state(bobs))
+                        try:
+                            msg = client.send_between(step - anchor_step, bobs["main"], bobs["aux"])
+                            if msg != "stored":
+                                print(f"  step {step:4d}  in-between frame: {msg}")
+                        except (OSError, ValueError) as e:
+                            print(f"  step {step:4d}  in-between frame not sent: {e}")
+                    else:
+                        pose_rows.append(read_joints(robot))
                 last_cmd = cmds[k]
                 if not args.dry_run:
                     sent = robot.send_action(to_action_dict(cmds[k]))   # after the safety clamp
@@ -1412,6 +1447,10 @@ def parse_args():
                    help="5555 = vla_server.py direct; point at semcom_server.py "
                         "to insert the SemCom pipeline later.")
     p.add_argument("--jpeg_quality", type=int, default=85)
+    p.add_argument("--between_frames", action="store_true",
+                   help="semcom_server --code_history only: also send the camera frames at steps 5 and 10 of "
+                        "every chunk, so the world model's history is coded real frames, not its own "
+                        "predictions.  Do NOT use with vla_server (it does not know these messages).")
     p.add_argument("--temperature", type=float, default=None,
                    help="Policy sampling temperature sent with every request (needs vla_server "
                         "with per-request temperature). Omit = server default (0 = greedy).")
