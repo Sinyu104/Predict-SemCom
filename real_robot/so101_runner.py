@@ -104,15 +104,21 @@ class PolicyTCPClient:
     Persistent TCP client for vla_server.py / semcom_server.py.
     Wire format: 4-byte big-endian length prefix + JSON payload.
 
-    Request : {seq, episode, jpeg_b64, jpeg_b64_wrist, instruction, unnorm_key, state}
-    Reply   : {seq, action, status[, exec_horizon][, message]}
+    Request : {seq, episode, jpeg_b64, jpeg_b64_wrist, instruction, unnorm_key, state, pose}
+    Reply   : {seq, action, status[, exec_horizon][, message]
+               [, pred_b64, recon_b64, tx_symbols, cbr, uncoded]}   (semcom_server --demo_feedback, display only)
+
+    `pose` = the joint readings (same units / order as `state`) of every control step since
+    the previous request: 1 row on the episode's first request, then one row per executed
+    step of the last chunk (15), the last row being `state`.  vla_server ignores it;
+    semcom_server's world model is driven by it.
 
     `episode` is ignored by vla_server but drives semcom_server's per-episode
     Ctrl-World history reset, so it is always sent.
 
     `exec_horizon` is absent from vla_server replies (execute the whole chunk)
-    and is 1 from semcom_server (its closed loop conditions on the action
-    actually taken, so it cannot hand out future actions).
+    and is the chunk length from semcom_server in wz2cam mode (the whole chunk runs
+    before the next request; older semcom modes sent 1).
     """
 
     def __init__(self, host: str, port: int, jpeg_quality: int = 85,
@@ -128,6 +134,12 @@ class PolicyTCPClient:
         self.last_jpeg_bits = 0
         self.last_msg_bits = 0
         self.last_server_tx_bits = None
+        # semcom_server --demo_feedback (display only): decoded predicted / reconstructed frames and the
+        # channel symbols this request used.  None when the server does not send them (vla_server).
+        self.last_demo = None          # {"pred": {"wrist", "top"} RGB, "recon": {...}} (224x224)
+        self.last_tx_symbols = None
+        self.last_cbr = None
+        self.last_uncoded = None
         print(f"[SO101Runner] Connecting to policy server at {host}:{port} ...")
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.settimeout(timeout_s)
@@ -161,7 +173,8 @@ class PolicyTCPClient:
 
     def request_action(self, cam_main_rgb: np.ndarray, cam_aux_rgb: np.ndarray | None,
                        instruction: str,
-                       state: list[float] | None = None) -> tuple[np.ndarray | None, int | None, str]:
+                       state: list[float] | None = None,
+                       pose: list[list[float]] | None = None) -> tuple[np.ndarray | None, int | None, str]:
         """
         cam_main_rgb -> jpeg_b64        (training observations_cam1 == wrist)
         cam_aux_rgb  -> jpeg_b64_wrist  (training observations_cam2 == top)
@@ -185,6 +198,8 @@ class PolicyTCPClient:
         }
         if state is not None:
             req["state"] = [float(v) for v in state]
+        if pose:
+            req["pose"] = [[float(v) for v in row] for row in pose]
         if self.temperature is not None:
             req["temperature"] = self.temperature
         if cam_aux_rgb is not None:
@@ -215,9 +230,30 @@ class PolicyTCPClient:
         # semcom_server may report the channel bits it actually sent for this request
         tx = reply.get("tx_bits")
         self.last_server_tx_bits = int(tx) if tx is not None else None
+        self._read_demo(reply)
 
         horizon = reply.get("exec_horizon")
         return actions, (int(horizon) if horizon is not None else None), "ok"
+
+    @staticmethod
+    def _decode_imgs(d) -> dict | None:
+        if not isinstance(d, dict) or not d:
+            return None
+        return {k: np.array(Image.open(io.BytesIO(base64.b64decode(v))).convert("RGB"), dtype=np.uint8)
+                for k, v in d.items()}
+
+    def _read_demo(self, reply: dict) -> None:
+        """Display-only fields of semcom_server --demo_feedback.  Never used for control."""
+        try:
+            sym = reply.get("tx_symbols")
+            self.last_tx_symbols = int(sym) if sym is not None else None
+            self.last_cbr = float(reply["cbr"]) if reply.get("cbr") is not None else None
+            self.last_uncoded = bool(reply["uncoded"]) if "uncoded" in reply else None
+            pred, recon = self._decode_imgs(reply.get("pred_b64")), self._decode_imgs(reply.get("recon_b64"))
+            self.last_demo = {"pred": pred, "recon": recon} if (pred or recon) else None
+        except Exception as e:        # display only: a bad field must never stop the arm loop
+            print(f"[SO101Runner] demo fields ignored: {e}")
+            self.last_demo = None
 
     def close(self):
         try:
@@ -464,6 +500,7 @@ class Preview:
         self.fps = record_fps
         self.tag = tag
         self.status_fn = None      # -> str drawn as a third line (run score: success / DAgger)
+        self.demo = None           # semcom_server demo frames: {"pred": {wrist, top}, "recon": {...}} -> extra rows
         self.name = "SO-101: wrist (jpeg_b64) | top (jpeg_b64_wrist)"
         self.writer = None
         self.last_img = None
@@ -534,7 +571,26 @@ class Preview:
             h = min(v.shape[0] for v in views)
             views = [v if v.shape[0] == h else cv2.resize(v, (int(v.shape[1] * h / v.shape[0]), h))
                      for v in views]
-            img = cv2.cvtColor(np.concatenate(views, axis=1), cv2.COLOR_RGB2BGR)
+            row = np.concatenate(views, axis=1)
+            rows = [row]
+            # semcom_server demo rows (display only): the world model's predicted frame and what the
+            # policy received (prediction corrected over the channel), each stretched to the camera
+            # row's layout so the three rows line up view by view.
+            for key, label in (("pred", "predicted (world model)"), ("recon", "received (sent to the policy)")):
+                d = (self.demo or {}).get(key)
+                if not d:
+                    continue
+                cells = []
+                for cam, v in (("wrist", wrist), ("top", top)):
+                    if v is None:
+                        continue
+                    w_cell = int(v.shape[1] * h / v.shape[0])
+                    cells.append(cv2.resize(d[cam], (w_cell, h)) if cam in d else np.zeros((h, w_cell, 3), np.uint8))
+                r = np.ascontiguousarray(np.concatenate(cells, axis=1)[:, :row.shape[1]])
+                cv2.putText(r, label, (10, h - 14), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 4, cv2.LINE_AA)
+                cv2.putText(r, label, (10, h - 14), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2, cv2.LINE_AA)
+                rows.append(r)
+            img = cv2.cvtColor(np.concatenate(rows, axis=0), cv2.COLOR_RGB2BGR)
             if self.scale != 1.0:
                 interp = cv2.INTER_AREA if self.scale < 1.0 else cv2.INTER_LINEAR   # AREA: sharp downscale
                 img = cv2.resize(img, None, fx=self.scale, fy=self.scale, interpolation=interp)
@@ -968,6 +1024,15 @@ def read_state(obs: dict) -> list[float]:
     return [float(obs[f"{name}.pos"]) for name in MOTOR_ORDER]
 
 
+def read_joints(robot: SO101Follower) -> list[float]:
+    """Joint positions only (no camera read), the same bus read and units as get_observation()."""
+    try:
+        pos = robot.bus.sync_read("Present_Position")
+        return [float(pos[name]) for name in MOTOR_ORDER]
+    except Exception:
+        return read_state(robot.get_observation())
+
+
 def load_instruction(task: str, data_dir: str, override: str | None) -> str:
     if override:
         return override
@@ -997,7 +1062,12 @@ def run_episode(robot: SO101Follower, client: PolicyTCPClient, instruction: str,
     last_cmd = None   # last target actually sent; the arm is holding it while we wait for the server
     ep_jpeg_bits = ep_msg_bits = 0
     ep_server_bits = None
+    ep_symbols, n_coded = 0, 0
     n_takeovers = human_frames = n_saved = 0
+    # Joint readings of every executed step since the last request (sent as `pose`).  The world
+    # model on semcom_server is driven by them; [] = the next request starts a new history there.
+    pose_rows: list[list[float]] = []
+    preview.demo = None
 
     def bits_text() -> str:
         def kb(b):
@@ -1005,6 +1075,10 @@ def run_episode(robot: SO101Follower, client: PolicyTCPClient, instruction: str,
         t = f"tx/req: jpeg {kb(client.last_jpeg_bits)}  msg {kb(client.last_msg_bits)}"
         if client.last_server_tx_bits is not None:
             t += f"  channel {kb(client.last_server_tx_bits)}"
+        if client.last_uncoded:
+            t += "  channel: first frame (uncoded)"
+        elif client.last_tx_symbols is not None:
+            t += f"  channel {client.last_tx_symbols} symbols (cbr {client.last_cbr:.4f})"
         t += f"   episode total: {ep_msg_bits / 1e6:.2f} Mb"
         return t
     t_start = time.perf_counter()
@@ -1050,8 +1124,13 @@ def run_episode(robot: SO101Follower, client: PolicyTCPClient, instruction: str,
 
             t_req = time.perf_counter()
             actions, horizon, status = client.request_action(
-                cam_main, cam_aux, instruction, state)
+                cam_main, cam_aux, instruction, state, pose=pose_rows + [state])
+            pose_rows = []
             lat_ms.append((time.perf_counter() - t_req) * 1000)
+            preview.demo = client.last_demo
+            if client.last_tx_symbols is not None and not client.last_uncoded:
+                ep_symbols += client.last_tx_symbols
+                n_coded += 1
             ep_jpeg_bits += client.last_jpeg_bits
             ep_msg_bits += client.last_msg_bits
             if client.last_server_tx_bits is not None:
@@ -1062,7 +1141,9 @@ def run_episode(robot: SO101Follower, client: PolicyTCPClient, instruction: str,
                        "latency_ms": round(lat_ms[-1], 1), "status": status,
                        "state": [round(v, 3) for v in state],
                        "jpeg_bits": client.last_jpeg_bits, "msg_bits": client.last_msg_bits,
-                       "server_tx_bits": client.last_server_tx_bits}
+                       "server_tx_bits": client.last_server_tx_bits,
+                       "tx_symbols": client.last_tx_symbols, "cbr": client.last_cbr,
+                       "uncoded": client.last_uncoded}
             if actions is None:
                 runlog.request(req_rec)
                 # Hold position: the servers' zero-vector fallback is a real
@@ -1076,9 +1157,9 @@ def run_episode(robot: SO101Follower, client: PolicyTCPClient, instruction: str,
             n_errors = 0
 
             # No exec_horizon (vla_server) -> execute the whole chunk, which is
-            # what makes remote inference viable.  exec_horizon=1 (semcom_server)
-            # -> one step per round trip, so the control rate collapses to
-            # 1 / round-trip latency.
+            # what makes remote inference viable.  semcom_server (wz2cam) sends the
+            # chunk length; exec_horizon=1 (older semcom modes) -> one step per round
+            # trip, so the control rate collapses to 1 / round-trip latency.
             n_exec = len(actions) if horizon is None else max(1, min(horizon, len(actions)))
 
             # Blend the chunk edge: over the first --blend_steps steps slide linearly from the
@@ -1099,10 +1180,13 @@ def run_episode(robot: SO101Follower, client: PolicyTCPClient, instruction: str,
                             "blend_steps": nb, "cmds": np.round(cmds, 3).tolist()})
             runlog.request(req_rec)
 
+            n_done = 0
             for k in range(n_exec):
                 if step >= args.max_steps or finish.pressed.is_set() or finish.toggle.is_set():
                     break                # a T press drops the rest of the chunk
                 t_tick = time.perf_counter()
+                if k > 0:                # pose after step k-1 = observation of frame base+k, read before the next command
+                    pose_rows.append(read_joints(robot))
                 last_cmd = cmds[k]
                 if not args.dry_run:
                     sent = robot.send_action(to_action_dict(cmds[k]))   # after the safety clamp
@@ -1111,10 +1195,13 @@ def run_episode(robot: SO101Follower, client: PolicyTCPClient, instruction: str,
                                   f"ep {ep_idx}  step {step + 1}  chunk {k + 1}/{n_exec}  "
                                   f"lat {lat_ms[-1]:.0f} ms", finish, sub=bits_text())
                 step += 1
+                n_done += 1
                 if period:
                     dt = time.perf_counter() - t_tick
                     if dt < period:
                         time.sleep(period - dt)
+            if n_done < n_exec:
+                pose_rows = []           # chunk cut short (takeover / end): the server restarts its history
 
             if args.verbose:
                 a  = ", ".join(f"{v:+7.2f}" for v in actions[0])
@@ -1154,12 +1241,14 @@ def run_episode(robot: SO101Follower, client: PolicyTCPClient, instruction: str,
               f"{n_saved} saved to the DAgger dataset")
     print(f"[SO101Runner] uplink: {ep_msg_bits / 1e6:.2f} Mb total, "
           f"{ep_msg_bits / nreq / 1e3:.1f} kb/request (JPEG {ep_jpeg_bits / nreq / 1e3:.1f} kb/request)"
-          + (f", channel {ep_server_bits / nreq / 1e3:.1f} kb/request" if ep_server_bits is not None else ""))
+          + (f", channel {ep_server_bits / nreq / 1e3:.1f} kb/request" if ep_server_bits is not None else "")
+          + (f", channel {ep_symbols / n_coded:.0f} symbols per coded request ({n_coded} coded)" if n_coded else ""))
     return {"steps": step, "hz": hz, "mean_latency_ms": mean_lat,
             "requests": len(lat_ms), "finished": finished, "skipped": skipped,
             "takeovers": n_takeovers, "human_frames": human_frames, "dagger_saved": n_saved,
             "kb_per_req": ep_msg_bits / nreq / 1e3, "jpeg_kb_per_req": ep_jpeg_bits / nreq / 1e3,
-            "chan_kb_per_req": (ep_server_bits / nreq / 1e3) if ep_server_bits is not None else None}
+            "chan_kb_per_req": (ep_server_bits / nreq / 1e3) if ep_server_bits is not None else None,
+            "symbols_per_coded_req": (ep_symbols / n_coded) if n_coded else None}
 
 
 def main():
